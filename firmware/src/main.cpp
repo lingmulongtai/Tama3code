@@ -36,7 +36,8 @@ static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
 // keeps the pet's screen rectangle small (faster pushes) and clear of the gauge ring.
 static const int PET_SX = 26, PET_SY = 4;
 static const int PET_RW = 210, PET_RH = 300;
-static const int PET_X = CX - 144 + PET_SX * 3 / 2, PET_Y = CY - 156 + PET_SY * 3 / 2;
+// The CO5300 takes windows that start on an even column/row and span an even count: keep both even.
+static const int PET_X = (CX - 144 + PET_SX * 3 / 2) & ~1, PET_Y = (CY - 156 + PET_SY * 3 / 2) & ~1;
 static uint16_t *petRect, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
@@ -695,6 +696,9 @@ static void pushSpan(int x0, int x1, int y0, int y1) {  // [x0, x1) x [y0, y1)
     if (x0 + j > maxx) maxx = x0 + j;
   }
   if (maxx < 0) return;
+  minx &= ~1;  // the panel garbles windows that start on an odd column or have an odd width
+  maxx |= 1;
+  if (maxx >= x1) maxx = x1 - 1;
   int w = maxx - minx + 1, h = y1 - y0;
   for (int y = y0; y < y1; y++) {
     const uint16_t *src = bg + y * W + minx;
