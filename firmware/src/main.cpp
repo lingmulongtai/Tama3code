@@ -38,7 +38,10 @@ static const int PET_SX = 26, PET_SY = 4;
 static const int PET_RW = 210, PET_RH = 300;
 // The CO5300 takes windows that start on an even column/row and span an even count: keep both even.
 static const int PET_X = (CX - 144 + PET_SX * 3 / 2) & ~1, PET_Y = (CY - 156 + PET_SY * 3 / 2) & ~1;
-static uint16_t *petRect, *petBg;
+// petStrip: a few rows of the pet, composed and pushed in turn (internal RAM, so composing stays fast;
+// a whole 210x300 frame there took 126 KB and left Wi-Fi too little to run HTTP requests).
+static const int PET_STRIP = 24;
+static uint16_t *petStrip, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
 static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLUE = 0x041F;
@@ -320,7 +323,7 @@ static void toPanelOrder(uint16_t *dst, const uint16_t *src) {
     }
   }
 }
-static void composePet(bool be);
+static void composePet(bool be, uint16_t *dst, int stride, int y0, int y1);
 
 // Animated values (home gauge): displayed % moves toward the target, charge sweep on plug-in.
 static float dispLeft = 0;
@@ -934,11 +937,8 @@ static void drawStatic() {
   // Full flush: the layer and the current pet frame together so the pet never blinks out.
   bool withPet = pet.ok && screen == HOME;
   if (withPet) {
-    composePet(false);
-    for (int y = 0; y < PET_RH; y++) {
-      memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
-      memcpy(bg + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
-    }
+    for (int y = 0; y < PET_RH; y++) memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
+    composePet(false, bg + PET_Y * W + PET_X, W, 0, PET_RH);  // in place: each pixel reads its backdrop first
   }
   if (pageA) {  // into the mirror, then out of it (same speed as cv->flush, and the mirror stays exact)
     toPanelOrder(pageA, bg);
@@ -981,14 +981,15 @@ static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; n
 // be = big-endian output: the panel wants MSB first, and handing it pre-swapped pixels lets the QSPI
 // driver DMA them straight out instead of swapping every pixel on the CPU.
 static int petBob = 0;  // gentle vertical float while idle (pixels), so the pet moves between frames
-static void composePet(bool be) {
+// Rows [y0, y1) of the pet over the layer in bg, into dst (row y0 at dst, rows stride pixels apart).
+static void composePet(bool be, uint16_t *dst0, int stride, int y0, int y1) {
   const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
-  for (int y = 0; y < PET_RH; y++) {
+  for (int y = y0; y < y1; y++) {
     const uint16_t *back = bg + (PET_Y + y) * W + PET_X;
     int sy = y - petBob;
     bool inside = sy >= 0 && sy < PET_RH;
     const uint16_t *row = src + (PET_SY + (inside ? sy : 0) * 2 / 3) * pet.w + PET_SX;
-    uint16_t *dst = petRect + y * PET_RW;
+    uint16_t *dst = dst0 + (y - y0) * stride;
     for (int x = 0; x < PET_RW; x++) {
       uint16_t px = inside ? row[x * 2 / 3] : 0;
       if (!px) px = back[x];
@@ -1000,8 +1001,11 @@ static void composePet(bool be) {
 static void drawPetFrame() {
   if (!pet.ok || screen != HOME) return;
   uint32_t t0 = micros();
-  composePet(true);
-  gfx->draw16bitBeRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
+  for (int y = 0; y < PET_RH; y += PET_STRIP) {
+    int y1 = min(PET_RH, y + PET_STRIP);
+    composePet(true, petStrip, PET_RW, y, y1);
+    gfx->draw16bitBeRGBBitmap(PET_X, PET_Y + y, petStrip, PET_RW, y1 - y);
+  }
   perfPetUs = micros() - t0;
 }
 
@@ -1499,8 +1503,8 @@ void setup() {
   cv->setTextWrap(false);  // long text must never wrap back over other elements
   bg = cv->getFramebuffer();
   // internal RAM: the pet is composed and pushed every frame (PSRAM made that ~25 ms)
-  petRect = (uint16_t *)heap_caps_malloc(PET_RW * PET_RH * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!petRect) petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+  petStrip = (uint16_t *)heap_caps_malloc(PET_RW * PET_STRIP * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!petStrip) petStrip = (uint16_t *)ps_malloc(PET_RW * PET_STRIP * 2);
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   shown = (uint16_t *)ps_malloc(W * H * 2);
   bandBuf = (uint16_t *)malloc(W * 8 * 2);  // internal RAM: pushed with DMA
@@ -1558,8 +1562,7 @@ static void prepareScreen(Screen to) {  // a screen entered by a swipe starts at
 static uint32_t perfCapUs = 0, perfRenderUs = 0;
 static void addPet(uint16_t *page) {  // the pet is drawn straight to the panel, not into the layer
   if (!pet.ok || screen != HOME) return;
-  composePet(true);
-  for (int y = 0; y < PET_RH; y++) memcpy(page + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
+  composePet(true, page + PET_Y * W + PET_X, W, 0, PET_RH);
 }
 
 // One row [x0, x0 + w) of the slide frame where page A has moved by px.
