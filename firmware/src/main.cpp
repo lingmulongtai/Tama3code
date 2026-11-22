@@ -17,6 +17,7 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include "esp_core_dump.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
@@ -1477,9 +1478,27 @@ static void drawPrs(const Data &d) {
 }
 
 // ---------------------------------------------------------------- main
+// ---------------------------------------------------------------- crash report
+// Why the chip last restarted, plus the panic's task and backtrace from the core dump in flash
+// (decode with: xtensa-esp32s3-elf-addr2line -pfiaC -e .pio/build/amoled175/firmware.elf <addrs>).
+static void printCrash() {
+  static const char *R[] = {"unknown", "power-on", "ext", "sw", "panic", "int-wdt", "task-wdt", "wdt", "deepsleep", "brownout", "sdio", "usb", "jtag", "efuse", "pwr-glitch", "cpu-lockup"};
+  int r = (int)esp_reset_reason();
+  Serial.printf("@@CRASH reset=%s\n", r < (int)(sizeof R / sizeof *R) ? R[r] : "?");
+  esp_core_dump_summary_t *s = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
+  if (s && esp_core_dump_get_summary(s) == ESP_OK) {
+    Serial.printf("@@CRASH task=%s pc=0x%08lx cause=%lu vaddr=0x%08lx bt=", s->exc_task, (unsigned long)s->exc_pc,
+                  (unsigned long)s->ex_info.exc_cause, (unsigned long)s->ex_info.exc_vaddr);
+    for (int i = 0; i < (int)s->exc_bt_info.depth; i++) Serial.printf("0x%08lx ", (unsigned long)s->exc_bt_info.bt[i]);
+    Serial.printf("%s\n", s->exc_bt_info.corrupted ? "(corrupted)" : "");
+  } else Serial.println("@@CRASH no core dump");
+  free(s);
+}
+
 void setup() {
   Serial.setRxBufferSize(16384);  // JSON lines arrive while a frame is being drawn
   Serial.begin(115200);
+  printCrash();
   cfgMtx = xSemaphoreCreateMutex();
   loadCfg();
   pinMode(BOOT_PIN, INPUT_PULLUP);
@@ -1794,6 +1813,8 @@ void loop() {
           slide.on = false; screen = slide.from; forceFullFlush = true; dirty = true;
         }
       }
+      else if (line.startsWith("@@CRASH")) printCrash();
+      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
