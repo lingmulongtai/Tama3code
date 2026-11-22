@@ -84,7 +84,8 @@ static volatile uint32_t dataVersion = 0;
 
 static void applyJson(const char *json) {
   JsonDocument doc;
-  if (deserializeJson(doc, json)) return;
+  DeserializationError err = deserializeJson(doc, json);
+  if (err) { Serial.printf("json error: %s\n", err.c_str()); return; }
   Data d;
   d.ok = doc["ok"] | false;
   strlcpy(d.activity, doc["activity"] | "idle", sizeof d.activity);
@@ -99,6 +100,7 @@ static void applyJson(const char *json) {
       it.rxMs = millis();
     }
   }
+  Serial.printf("data: ok=%d n=%u act=%s\n", d.ok, d.n, d.activity);
   portENTER_CRITICAL(&dataMux);
   data = d;
   dataVersion++;
@@ -284,6 +286,7 @@ static void wifiTask(void *) {
 
 // ---------------------------------------------------------------- main
 void setup() {
+  Serial.setRxBufferSize(8192);  // JSON lines arrive while a frame is being drawn
   Serial.begin(115200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   Wire.begin(IIC_SDA, IIC_SCL);
@@ -382,6 +385,7 @@ void loop() {
   static char lastAct[12] = "idle";
   if (strcmp(act, lastAct)) {
     if (!strcmp(act, "waiting")) wake();  // approval needed: light up
+    if (!strcmp(act, "done")) { wake(); playOnce(JUMP); }
     strlcpy(lastAct, act, sizeof lastAct);
   }
 

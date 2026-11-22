@@ -11,11 +11,13 @@ let key = process.env.BRIDGE_KEY;
 if (!key) { try { key = fs.readFileSync(KEYFILE, 'utf8').trim(); } catch { key = crypto.randomBytes(12).toString('hex'); fs.writeFileSync(KEYFILE, key, { mode: 0o600 }); } }
 const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.meta.url), 'utf8')).access_token;
 
-let state = { ok: false, updatedAt: 0, providers: [] };
+let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
+let activity = 'idle';
 
 const compact = (config) => ({
   ok: true,
   updatedAt: Date.now(),
+  activity,
   serverTime: config.serverTime,
   providers: (config.providers || [])
     .filter((p) => p.enabled && p.usageLimits?.windows?.length)
@@ -27,6 +29,40 @@ const compact = (config) => ({
       })),
     })),
 });
+
+// Thread activity -> pet mood. Polls a one-shot shell snapshot (the stream's delta shape is not needed).
+function moodOf(threads) {
+  const now = Date.now();
+  const live = threads.filter((t) => !t.archivedAt && !t.deletedAt);
+  if (live.some((t) => t.pendingRuntimeRequest || t.status === 'waiting')) return 'waiting';
+  if (live.some((t) => ['preparing', 'queued', 'starting', 'running'].includes(t.status))) return 'running';
+  const recent = (t, ms) => t.latestRunCompletedAt && now - Date.parse(t.latestRunCompletedAt) < ms;
+  if (live.some((t) => t.status === 'failed' && recent(t, 30000))) return 'failed';
+  if (live.some((t) => t.status === 'completed' && recent(t, 15000))) return 'done';
+  return 'idle';
+}
+
+async function pollActivity() {
+  const r = await fetch(`${T3}/api/auth/websocket-ticket/rpc`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
+  if (!r.ok) throw new Error(`ticket ${r.status}`);
+  const { ticket } = await r.json();
+  const ws = new WebSocket(`${T3.replace('http', 'ws')}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws error')); });
+  const snap = await new Promise((res, rej) => {
+    const timer = setTimeout(() => rej(new Error('shell timeout')), 8000);
+    ws.onmessage = (e) => {
+      const m = JSON.parse(String(e.data));
+      const v = m._tag === 'Chunk' && m.values.find((x) => x.kind === 'snapshot' && x.snapshot?.threads);
+      if (v) { clearTimeout(timer); res(v.snapshot); }
+    };
+    ws.send(JSON.stringify({ _tag: 'Request', id: '2', tag: 'orchestration.subscribeShell', payload: {}, headers: [] }));
+  });
+  ws.close();
+  activity = moodOf(snap.threads);
+  state.activity = activity;
+}
+
+(async () => { for (;;) { try { await pollActivity(); } catch (e) { console.error('activity:', e.message); } await new Promise((r) => setTimeout(r, 3000)); } })();
 
 async function connect() {
   const r = await fetch(`${T3}/api/auth/websocket-ticket/rpc`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
@@ -58,12 +94,15 @@ http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state));
 }).listen(PORT, '0.0.0.0', () => console.log(`bridge on :${PORT} (key in .bridge-key)`));
 
+// Drop fields the firmware ignores so a line stays small.
+const slim = (s) => ({ ok: s.ok, activity: s.activity, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
+
 // Dev mode: `node bridge.mjs --serial /dev/cu.usbmodemXXXX` pushes one JSON line every 3s over USB.
 const si = process.argv.indexOf('--serial');
 if (si > 0) {
   const dev = process.argv[si + 1];
   execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl']);
   const out = fs.openSync(dev, 'w');
-  setInterval(() => { try { fs.writeSync(out, JSON.stringify(state) + '\n'); } catch (e) { console.error('serial:', e.message); } }, 3000);
+  setInterval(() => { try { fs.writeSync(out, JSON.stringify(slim(state)) + '\n'); } catch (e) { console.error('serial:', e.message); } }, 3000);
   console.log(`serial -> ${dev}`);
 }
