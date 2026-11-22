@@ -4,6 +4,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
+import { createVoice } from './voice.mjs';
 
 const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
 const PORT = Number(process.env.PORT || 8787);
@@ -14,6 +15,7 @@ const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.met
 
 let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
 let activity = 'idle';
+let target = null; // thread voice messages are sent to: the most recently used live thread
 
 const SHORT_PROVIDER = { Antigravity: 'AG' };
 const shortName = (n) => SHORT_PROVIDER[n] || (n.length > 8 ? n.slice(0, 8) : n);
@@ -66,6 +68,10 @@ async function pollActivity() {
   });
   ws.close();
   activity = moodOf(snap.threads);
+  const liveThreads = snap.threads.filter((t) => !t.archivedAt && !t.deletedAt);
+  const stamp = (t) => Date.parse(t.latestUserMessageAt || t.updatedAt || 0) || 0;
+  const top = liveThreads.sort((a, b) => stamp(b) - stamp(a))[0];
+  target = top ? { id: top.id, title: top.title || '', status: top.status } : null;
   state.activity = activity;
 }
 
@@ -95,10 +101,20 @@ async function connect() {
 
 (async () => { for (;;) { try { await connect(); } catch (e) { console.error('t3:', e.message); } state.ok = false; await new Promise((r) => setTimeout(r, 5000)); } })();
 
-http.createServer((req, res) => {
+http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
-  if (u.pathname !== '/state' || u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
-  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state));
+  if (u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
+  const send = (obj) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
+  if (u.pathname === '/state') return send({ ...state, voice: voiceOut() });
+  if (u.pathname === '/voice' && req.method === 'POST') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    return send({ voice: await voice.handleAudio(Buffer.concat(chunks)).then(() => voiceOut()) });
+  }
+  const id = Number(u.searchParams.get('id'));
+  if (u.pathname === '/voice/send') return send({ voice: await voice.confirm(id).then(() => voiceOut()) });
+  if (u.pathname === '/voice/cancel') { voice.cancel(id); return send({ voice: voiceOut() }); }
+  res.writeHead(404).end();
 }).listen(PORT, '0.0.0.0', () => {
   console.log(`bridge on :${PORT} (key in .bridge-key)`);
   // Paste one of these into the device's Wi-Fi setup form (PWR x2 -> Wi-Fi setup).
@@ -106,25 +122,52 @@ http.createServer((req, res) => {
     for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) console.log(`device URL: http://${a.address}:${PORT}/state?key=${key}`);
 });
 
+const voice = createVoice({ t3: T3, token, getTarget: () => target, onChange: () => pushSerial() });
+const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text, to: voice.state.to, err: voice.state.err } : undefined);
+
 // Drop fields the firmware ignores so a line stays small.
-const slim = (s) => ({ ok: s.ok, activity: s.activity, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
+const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
 
 // Dev mode: `node bridge.mjs --serial /dev/cu.usbmodemXXXX` pushes one JSON line every 3s over USB.
+let pushSerial = () => {};
 const si = process.argv.indexOf('--serial');
 if (si > 0) {
   const dev = process.argv[si + 1];
-  let out = null;
+  let fd = null;
+  let rbuf = Buffer.alloc(0);
+  const drop = () => { if (fd !== null) { try { fs.closeSync(fd); } catch {} fd = null; rbuf = Buffer.alloc(0); } };
+  // Device -> bridge frames: "@@VOICE <bytes>\n" + PCM, "@@SEND <id>\n", "@@CANCEL <id>\n"; other lines are logs.
+  const onData = async (chunk) => {
+    rbuf = Buffer.concat([rbuf, chunk]);
+    for (;;) {
+      const nl = rbuf.indexOf(10);
+      if (nl < 0) { if (rbuf.length > 65536) rbuf = Buffer.alloc(0); return; }
+      const line = rbuf.subarray(0, nl).toString('latin1');
+      if (line.startsWith('@@VOICE ')) {
+        const n = Number(line.slice(8));
+        if (rbuf.length < nl + 1 + n) return; // wait for the rest of the audio
+        const pcm = Buffer.from(rbuf.subarray(nl + 1, nl + 1 + n));
+        rbuf = rbuf.subarray(nl + 1 + n);
+        voice.handleAudio(pcm);
+      } else {
+        rbuf = rbuf.subarray(nl + 1);
+        if (line.startsWith('@@SEND ')) voice.confirm(Number(line.slice(7)));
+        else if (line.startsWith('@@CANCEL ')) voice.cancel(Number(line.slice(9)));
+      }
+    }
+  };
   const open = () => {
     try {
       execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl'], { stdio: 'ignore' });
-      out = fs.openSync(dev, 'w');
+      fd = fs.openSync(dev, 'r+');
+      const rs = fs.createReadStream(null, { fd, autoClose: false });
+      rs.on('data', onData);
+      rs.on('error', drop);
       console.log(`serial -> ${dev}`);
-    } catch { out = null; }
+    } catch { drop(); }
   };
+  pushSerial = () => { if (fd === null) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
   open();
   // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
-  setInterval(() => {
-    if (out === null) return open();
-    try { fs.writeSync(out, JSON.stringify(slim(state)) + '\n'); } catch { try { fs.closeSync(out); } catch {} out = null; }
-  }, 3000);
+  setInterval(() => (fd === null ? open() : pushSerial()), 3000);
 }
