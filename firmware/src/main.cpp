@@ -9,6 +9,7 @@
 #include "TouchDrvCSTXXX.hpp"
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
+#include "mic.h"
 #include "pin_config.h"
 
 #include <HTTPClient.h>
@@ -294,7 +295,8 @@ static void drawHome(const Data &d) {
   const Item &a = d.items[sel];
   bool na = a.used < 0;
   if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE);  // countdown to settings
-  else drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_ORANGE : 0);
+  else if (pttHeld) drawDial(1.0f, true, P_ORANGE);  // voice input: whole ring glows orange
+  else drawDial(na ? 0 : dispLeft / 100.0f, !na, 0);
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
@@ -666,6 +668,7 @@ void setup() {
     pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
 
+  Serial.printf("mic: %s\n", micBegin() ? "ok" : "FAILED");
   if (!gfx->begin()) Serial.println("gfx begin failed");
   applyBrightness();
   cv = new Arduino_Canvas(W, H, gfx, 0, 0);
@@ -722,6 +725,26 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
+      else if (line.startsWith("@@REG ")) {  // dev: write an ES7210 register, "@@REG 13 00"
+        unsigned r = 0, v = 0;
+        sscanf(line.c_str() + 6, "%x %x", &r, &v);
+        micWriteReg(r, v);
+      } else if (line.startsWith("@@MIC")) {  // dev: record N seconds, print stats, dump raw PCM
+        int sec = constrain(line.substring(5).toInt(), 1, 10);
+        micStart();
+        delay(500);
+        micProbe();
+        delay(sec * 1000);
+        micStop();
+        size_t n = micSamples();
+        const int16_t *d = micData();
+        double sum = 0; int pk = 0;
+        for (size_t i = 0; i < n; i++) { int v = abs(d[i]); sum += (double)d[i] * d[i]; if (v > pk) pk = v; }
+        Serial.printf("mic: n=%u peak=%d rms=%.1f\n", (unsigned)n, pk, n ? sqrt(sum / n) : 0.0);
+        micDebug();
+        Serial.printf("@@PCM %u\n", (unsigned)(n * 2));
+        for (size_t o = 0; o < n * 2; o += 4096) Serial.write((const uint8_t *)d + o, min((size_t)4096, n * 2 - o));
+      }
       line = "";
     } else if (line.length() < 4096) line += c;
   }
