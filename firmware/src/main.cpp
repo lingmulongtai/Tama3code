@@ -972,7 +972,10 @@ void loop() {
     if (pttHeld) {
       pttHeld = false;
       micStop();
+      int peak = 0;
+      { const int16_t *d = micData(); size_t n = micSamples(); for (size_t i = 0; i < n; i += 4) { int v = abs(d[i]); if (v > peak) peak = v; } }
       if (micSamples() < MIC_RATE * 4 / 10) { vs = V_NONE; }  // under 0.4 s: ignore
+      else if (peak < 24) { strlcpy(vErr, "mic is silent", sizeof vErr); vs = V_ERR; vsMs = now; screen = VOICE; }
       else {
         portENTER_CRITICAL(&dataMux);
         vBaseId = data.vid;

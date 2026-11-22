@@ -166,7 +166,7 @@ if (si > 0) {
       console.log(`serial -> ${dev}`);
     } catch { drop(); }
   };
-  pushSerial = () => { if (fd === null) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
+  pushSerial = () => { if (fd === null || process.env.BRIDGE_NO_PUSH) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
   open();
   // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
   setInterval(() => (fd === null ? open() : pushSerial()), 3000);

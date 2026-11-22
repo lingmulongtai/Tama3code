@@ -79,6 +79,7 @@ export function createVoice({ t3, token, getTarget, onChange }) {
 
     async handleAudio(pcm16) {
       const id = ++seq;
+      if (process.env.VOICE_DEBUG_DIR) (await import('node:fs')).writeFileSync(`${process.env.VOICE_DEBUG_DIR}/voice-${id}.pcm`, pcm16);
       pending = null;
       const target = getTarget();
       set({ id, st: 'transcribing', text: '', to: target?.title || '', err: '' });
