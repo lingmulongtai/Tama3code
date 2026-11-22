@@ -13,6 +13,7 @@
 #include "pin_config.h"
 
 #include <HTTPClient.h>
+#include <U8g2lib.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -87,6 +88,11 @@ struct Data {
   uint8_t n = 0;
   char activity[12] = "idle";
   bool ok = false;
+  uint32_t vid = 0;  // voice session id from the bridge (0 = none)
+  char vst[12] = "";
+  char vtext[200] = "";
+  char vto[64] = "";
+  char verr[64] = "";
 };
 static Data data;
 static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
@@ -95,24 +101,37 @@ static volatile uint32_t dataVersion = 0;
 static void applyJson(const char *json, uint8_t src) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, json);
-  if (err) { Serial.printf("json error: %s\n", err.c_str()); return; }
+  if (err) return;
   Data d;
-  d.ok = doc["ok"] | false;
-  strlcpy(d.activity, doc["activity"] | "idle", sizeof d.activity);
-  for (JsonObject p : doc["providers"].as<JsonArray>()) {
-    for (JsonObject w : p["windows"].as<JsonArray>()) {
-      if (d.n >= 12) break;
-      Item &it = d.items[d.n++];
-      strlcpy(it.name, p["name"] | "?", sizeof it.name);
-      strlcpy(it.label, w["label"] | "", sizeof it.label);
-      it.used = w["used"] | 0.0f;
-      it.resetIn = w["resetIn"] | 0;
-      it.rxMs = millis();
+  if (!doc["providers"].is<JsonArray>()) {  // e.g. a voice-only reply: keep what we have
+    portENTER_CRITICAL(&dataMux);
+    d = data;
+    portEXIT_CRITICAL(&dataMux);
+  } else {
+    d.ok = doc["ok"] | false;
+    strlcpy(d.activity, doc["activity"] | "idle", sizeof d.activity);
+    for (JsonObject p : doc["providers"].as<JsonArray>()) {
+      for (JsonObject w : p["windows"].as<JsonArray>()) {
+        if (d.n >= 12) break;
+        Item &it = d.items[d.n++];
+        strlcpy(it.name, p["name"] | "?", sizeof it.name);
+        strlcpy(it.label, w["label"] | "", sizeof it.label);
+        it.used = w["used"] | 0.0f;
+        it.resetIn = w["resetIn"] | 0;
+        it.rxMs = millis();
+      }
     }
+    lastDataMs = millis();
+    dataSrc = src;
   }
-  Serial.printf("data: ok=%d n=%u act=%s\n", d.ok, d.n, d.activity);
-  lastDataMs = millis();
-  dataSrc = src;
+  JsonObject v = doc["voice"];
+  if (v) {
+    d.vid = v["id"] | 0;
+    strlcpy(d.vst, v["st"] | "", sizeof d.vst);
+    strlcpy(d.vtext, v["text"] | "", sizeof d.vtext);
+    strlcpy(d.vto, v["to"] | "", sizeof d.vto);
+    strlcpy(d.verr, v["err"] | "", sizeof d.verr);
+  }
   portENTER_CRITICAL(&dataMux);
   data = d;
   dataVersion++;
@@ -160,7 +179,7 @@ static void saveCfg() {
 }
 
 // ---------------------------------------------------------------- screens
-enum Screen { HOME, BARS, SETTINGS, SETUP };
+enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE };
 static Screen screen = HOME;
 static int usagePage = 0;  // which page of usage bars
 static int sel = 0;        // item shown on the home page
@@ -198,7 +217,7 @@ static void pt(const char *s, int x, int y, int size, uint16_t color, int align 
 }
 
 // Gauge ring made of 8 px blocks on a 10 px grid, lit clockwise from 12 o'clock.
-static void drawDial(float frac, bool show, int override = 0) {
+static void drawDial(float frac, bool show, int override = 0, float start = 0) {
   const int CELL = 10, ORG = (W - 46 * CELL) / 2;
   for (int j = 0; j < 46; j++) {
     for (int i = 0; i < 46; i++) {
@@ -208,7 +227,8 @@ static void drawDial(float frac, bool show, int override = 0) {
       if (d < 205 || d > 226) continue;
       float a = atan2f(dx, -dy) * 0.5f / PI;
       if (a < 0) a += 1.0f;
-      bool lit = show && a <= frac;
+      float rel = a - start; if (rel < 0) rel += 1.0f;
+      bool lit = show && rel <= frac;
       uint16_t c = P_TRACK;
       if (lit) c = override ? (uint16_t)override : leftColor(frac * 100.0f);
       cv->fillRect(cx - 4, cy - 4, 8, 8, c);
@@ -460,6 +480,84 @@ static void drawSetup() {
   pt("tap screen to cancel", CX, 392, 2, P_DIM);
 }
 
+// ---------------------------------------------------------------- voice input
+// Hold BOOT: record. Release: the audio goes to the bridge (T3 transcribes it), the text comes back,
+// a 3 s countdown runs (tap = cancel), then the bridge sends it to the latest T3 thread.
+enum VState { V_NONE, V_REC, V_UP, V_TEXT, V_SENDING, V_DONE, V_ERR };
+static VState vs = V_NONE;
+static uint32_t vsMs = 0, vId = 0, vBaseId = 0;
+static char vText[200], vTo[64], vErr[64];
+static const uint32_t VOICE_CONFIRM_MS = 3000;
+
+static const uint8_t *JP_FONT = u8g2_font_unifont_t_japanese2;
+
+// Japanese text (UTF-8) in 16 px Unifont. (x, y) = top-left.
+static void jt(const char *s, int x, int y, uint16_t color) {
+  cv->setFont(JP_FONT);
+  cv->setUTF8Print(true);
+  cv->setTextColor(color);
+  cv->setCursor(x, y + 13);
+  cv->print(s);
+  cv->setUTF8Print(false);
+}
+
+// Greedy wrap by display width (ASCII 8 px, everything else 16 px). Returns line count.
+static int wrapJp(const char *s, int maxW, int *starts, int *lens, int maxLines) {
+  int n = 0, i = 0, len = strlen(s);
+  while (i < len && n < maxLines) {
+    int start = i, w = 0;
+    while (i < len) {
+      uint8_t c = s[i];
+      int cl = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+      int cw = c < 0x80 ? 8 : 16;
+      if (w + cw > maxW) break;
+      w += cw;
+      i += cl;
+    }
+    if (i == start) i += 1;
+    starts[n] = start;
+    lens[n] = i - start;
+    n++;
+  }
+  return n;
+}
+
+static void drawVoice() {
+  uint32_t now = millis();
+  if (vs == V_UP || vs == V_SENDING) {
+    drawDial(0.22f, true, P_ORANGE, fmodf(now / 1400.0f, 1.0f));  // spinner
+    pt(vs == V_UP ? "LISTENING..." : "SENDING...", CX, CY - 7, 2, P_WHITE);
+    return;
+  }
+  if (vs == V_DONE) { drawDial(1.0f, true, P_GREEN); pt("SENT", CX, CY - 14, 4, P_GREEN); return; }
+  if (vs == V_ERR) {
+    drawDial(1.0f, true, P_RED);
+    pt("VOICE ERROR", CX, CY - 40, 2, P_RED);
+    pt(vErr, CX, CY - 7, 2, P_DIM);
+    return;
+  }
+  if (vs == V_TEXT) {
+    float left = 1.0f - (float)(now - vsMs) / VOICE_CONFIRM_MS;
+    drawDial(left < 0 ? 0 : left, true, P_WHITE);  // countdown to sending
+    char to[80];
+    snprintf(to, sizeof to, "> %s", vTo);
+    int st[8], ln[8];
+    // target thread (single line, clipped) then the recognised text
+    int tn = wrapJp(to, 270, st, ln, 1);
+    char tl[80];
+    snprintf(tl, sizeof tl, "%.*s", ln[0], to + st[0]);
+    jt(tl, 98, 58, P_DIM);
+    int n = wrapJp(vText, 270, st, ln, 6);
+    for (int i = 0; i < n; i++) {
+      char line[80];
+      snprintf(line, sizeof line, "%.*s", ln[i] < 79 ? ln[i] : 79, vText + st[i]);
+      jt(line, 98, 98 + i * 24, P_WHITE);
+    }
+    (void)tn;
+    pt("tap to cancel", CX, 392, 2, P_DIM);
+  }
+}
+
 static void drawStatic() {
   Data d;
   portENTER_CRITICAL(&dataMux);
@@ -472,6 +570,7 @@ static void drawStatic() {
     case BARS: drawBars(d); if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE); break;
     case SETTINGS: drawSettings(); break;
     case SETUP: drawSetup(); break;
+    case VOICE: drawVoice(); break;
   }
 
   // Flush the layer and the current pet frame together so the pet never blinks out.
@@ -649,6 +748,69 @@ static void wifiTask(void *) {
   }
 }
 
+// ---------------------------------------------------------------- voice transport
+static volatile bool vUpFailed = false;
+static char vUpErr[48];
+
+static bool useSerial() { return dataSrc == 1 && linkFresh(); }
+static bool bridgeUrl(const char *path, uint32_t id, String &out) {
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  String u = cfg.url;
+  xSemaphoreGive(cfgMtx);
+  int i = u.indexOf("/state");
+  if (i < 0) return false;
+  out = u.substring(0, i) + path + u.substring(i + 6);
+  if (id) out += "&id=" + String(id);
+  return true;
+}
+
+static void voiceUploadTask(void *) {
+  size_t bytes = micSamples() * 2;
+  const uint8_t *d = (const uint8_t *)micData();
+  String url;
+  if (useSerial()) {
+    Serial.printf("@@VOICE %u\n", (unsigned)bytes);
+    for (size_t o = 0; o < bytes; o += 4096) {
+      Serial.write(d + o, min((size_t)4096, bytes - o));
+      vTaskDelay(1);
+    }
+  } else if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
+    HTTPClient http;
+    http.setTimeout(25000);
+    if (http.begin(url)) {
+      int code = http.POST((uint8_t *)d, bytes);
+      if (code == 200) applyJson(http.getString().c_str(), 2);
+      else { snprintf(vUpErr, sizeof vUpErr, "upload failed (%d)", code); vUpFailed = true; }
+      http.end();
+    } else { snprintf(vUpErr, sizeof vUpErr, "bad bridge URL"); vUpFailed = true; }
+  } else {
+    snprintf(vUpErr, sizeof vUpErr, "no link to bridge"); vUpFailed = true;
+  }
+  vTaskDelete(nullptr);
+}
+
+struct CtlJob { char kind[8]; uint32_t id; };
+static void voiceCtlTask(void *arg) {
+  CtlJob job = *(CtlJob *)arg;
+  delete (CtlJob *)arg;
+  String url;
+  if (useSerial()) {
+    Serial.printf("@@%s %lu\n", job.kind, (unsigned long)job.id);
+  } else if (WiFi.status() == WL_CONNECTED && bridgeUrl(!strcmp(job.kind, "SEND") ? "/voice/send" : "/voice/cancel", job.id, url)) {
+    HTTPClient http;
+    http.setTimeout(15000);
+    if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
+    http.end();
+  }
+  vTaskDelete(nullptr);
+}
+static void voiceCtl(const char *kind, uint32_t id) {
+  CtlJob *j = new CtlJob;
+  strlcpy(j->kind, kind, sizeof j->kind);
+  j->id = id;
+  xTaskCreate(voiceCtlTask, "vctl", 6144, j, 1, nullptr);
+}
+
 // ---------------------------------------------------------------- main
 void setup() {
   Serial.setRxBufferSize(8192);  // JSON lines arrive while a frame is being drawn
@@ -725,7 +887,22 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
-      else if (line.startsWith("@@REG ")) {  // dev: write an ES7210 register, "@@REG 13 00"
+      else if (line.startsWith("@@VUP ")) {  // dev: "@@VUP <bytes>" + raw PCM -> run the voice flow as if recorded
+        size_t n = line.substring(6).toInt();
+        uint8_t *tmp = (uint8_t *)ps_malloc(n);
+        size_t got = 0;
+        uint32_t t0 = millis();
+        while (tmp && got < n && millis() - t0 < 15000) { int c = Serial.read(); if (c >= 0) tmp[got++] = c; else delay(1); }
+        if (tmp && got == n) {
+          micLoad(tmp, n);
+          portENTER_CRITICAL(&dataMux);
+          vBaseId = data.vid;
+          portEXIT_CRITICAL(&dataMux);
+          wake(); vs = V_UP; vsMs = now; screen = VOICE; vUpFailed = false;
+          xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
+        }
+        free(tmp);
+      } else if (line.startsWith("@@REG ")) {  // dev: write an ES7210 register, "@@REG 13 00"
         unsigned r = 0, v = 0;
         sscanf(line.c_str() + 6, "%x %x", &r, &v);
         micWriteReg(r, v);
@@ -771,6 +948,7 @@ void loop() {
           else zone = 0;
         } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
         else if (screen == SETUP) { stopPortal(); screen = SETTINGS; dirty = true; }
+        else if (screen == VOICE && vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
       }
     }
     lastActiveMs = now;
@@ -780,10 +958,30 @@ void loop() {
   // BOOT button: short = next screen, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
   if (boot && !bootDown) { bootDown = true; bootDownMs = now; }
-  if (boot && bootDown && !pttHeld && now - bootDownMs > 600) { pttHeld = true; wake(); dirty = true; Serial.println("ptt: start"); }
+  if (boot && bootDown && !pttHeld && vs == V_NONE && now - bootDownMs > 600) {
+    wake();
+    if (micStart()) {
+      pttHeld = true;
+      vs = V_REC;
+      if (screen != HOME) screen = HOME;  // the orange ring lives on the home screen
+      dirty = true;
+    }
+  }
   if (!boot && bootDown) {
     bootDown = false;
-    if (pttHeld) { pttHeld = false; Serial.println("ptt: end"); }
+    if (pttHeld) {
+      pttHeld = false;
+      micStop();
+      if (micSamples() < MIC_RATE * 4 / 10) { vs = V_NONE; }  // under 0.4 s: ignore
+      else {
+        portENTER_CRITICAL(&dataMux);
+        vBaseId = data.vid;
+        portEXIT_CRITICAL(&dataMux);
+        vs = V_UP; vsMs = now; screen = VOICE; vUpFailed = false;
+        xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
+      }
+    }
+    else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
     else {
       bool wasAwake = (power == AWAKE);
       wake();
@@ -868,6 +1066,32 @@ void loop() {
     if (!strcmp(act, "waiting")) wake();  // approval needed: light up
     if (!strcmp(act, "done")) { wake(); playOnce(JUMP); }
     strlcpy(lastAct, act, sizeof lastAct);
+  }
+
+  // Voice session progress (driven by what the bridge reports).
+  if (vs != V_NONE && vs != V_REC) {
+    lastActiveMs = now;  // keep the screen on while a voice message is in flight
+    uint32_t dvid;
+    char dst[12];
+    portENTER_CRITICAL(&dataMux);
+    dvid = data.vid;
+    strlcpy(dst, data.vst, sizeof dst);
+    if (dvid > vBaseId && (vs == V_UP || vs == V_TEXT || vs == V_SENDING)) {
+      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vId = dvid; vs = V_TEXT; vsMs = now; }
+      else if (!strcmp(dst, "sending") && vs != V_SENDING) { vs = V_SENDING; vsMs = now; }
+      else if (!strcmp(dst, "sent")) { vs = V_DONE; vsMs = now; }
+      else if (!strcmp(dst, "cancelled")) { vs = V_NONE; }
+      else if (!strcmp(dst, "error")) { strlcpy(vErr, data.verr, sizeof vErr); vs = V_ERR; vsMs = now; }
+    }
+    portEXIT_CRITICAL(&dataMux);
+    if (vs == V_NONE) goHome();
+    if (vUpFailed && vs == V_UP) { vUpFailed = false; strlcpy(vErr, vUpErr, sizeof vErr); vs = V_ERR; vsMs = now; }
+    if (vs == V_UP && now - vsMs > 25000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
+    if (vs == V_SENDING && now - vsMs > 15000) { strlcpy(vErr, "send timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
+    if (vs == V_TEXT && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }
+    if (vs == V_DONE && now - vsMs > 2500) { vs = V_NONE; goHome(); }
+    if (vs == V_ERR && now - vsMs > 3500) { vs = V_NONE; goHome(); }
+    if (screen == VOICE) dirty = true;
   }
 
   if (power == SLEEP) { delay(30); return; }

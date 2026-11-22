@@ -42,6 +42,7 @@ export function createVoice({ t3, token, getTarget, onChange }) {
 
   // Dispatch via the orchestration RPC. The result is logged so protocol surprises are visible.
   async function dispatch(threadId, text, running) {
+    if (process.env.VOICE_DRY_RUN) { console.log(`[dry run] would send to ${threadId}: ${text}`); return; }
     const r = await fetch(`${t3}/api/auth/websocket-ticket/rpc`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
     if (!r.ok) throw new Error(`ticket ${r.status}`);
     const { ticket } = await r.json();

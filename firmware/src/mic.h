@@ -10,6 +10,7 @@ size_t micSamples();             // samples captured so far
 const int16_t *micData();
 uint16_t micLevel();             // recent peak, 0..32767 (for a level meter)
 void micDebug();
+void micLoad(const uint8_t *data, size_t bytes);
 void micWriteReg(uint8_t reg, uint8_t v);
 void micProbe();
 static const uint32_t MIC_RATE = 16000;

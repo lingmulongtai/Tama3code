@@ -133,3 +133,11 @@ void micDebug() {
   for (size_t i = 0; i < 16 && i < nSamples; i++) Serial.printf(" %d", buf[i]);
   Serial.println();
 }
+
+// Dev helper: load raw int16 PCM into the capture buffer (simulates a recording).
+void micLoad(const uint8_t *data, size_t bytes) {
+  size_t n = bytes / 2;
+  if (!buf || n > MAX_SAMPLES) return;
+  memcpy(buf, data, n * 2);
+  nSamples = n;
+}
