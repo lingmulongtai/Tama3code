@@ -9,9 +9,9 @@ export const TOKEN_FILE = new URL('.token.json', import.meta.url);
 const SCOPES = ['orchestration:read', 'orchestration:operate'];
 
 export async function pair(t3 = process.env.T3_URL || 'http://127.0.0.1:3773') {
-  const args = ['auth', 'pairing', 'create', '--json', '--ttl', '5m', '--label', 'tamacode bridge'];
+  const args = ['auth', 'pairing', 'create', '--json', '--ttl', '5m', '--label', 'tamacode-bridge'];
   for (const s of SCOPES) args.push('--scope', s);
-  // On Windows `t3` is a .cmd shim, which only runs through a shell.
+  // On Windows `t3` is a .cmd shim, which only runs through a shell, so no argument may contain spaces.
   const out = execFileSync('t3', args, { encoding: 'utf8', shell: process.platform === 'win32' });
   const { credential } = JSON.parse(out.slice(out.indexOf('{')));
   const r = await fetch(`${t3}/oauth/token`, {
