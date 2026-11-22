@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
 import { createVoice } from './voice.mjs';
 
@@ -149,54 +149,82 @@ if (si > 0) {
   const dev = process.argv[si + 1];
   let fd = null;
   let rbuf = Buffer.alloc(0);
-  const drop = () => { if (fd !== null) { try { fs.closeSync(fd); } catch {} fd = null; rbuf = Buffer.alloc(0); } };
-  // Device -> bridge frames: "@@VOICE <bytes>\n" + PCM, "@@SEND <id>\n", "@@CANCEL <id>\n"; other lines are logs.
+  let upload = null; // voice upload being assembled: { total, parts, got, next, lastMs }
+  let reader = null;
+  const drop = () => {
+    if (reader) { try { reader.kill(); } catch {} reader = null; }
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} fd = null; }
+    rbuf = Buffer.alloc(0); upload = null;
+  };
+  const reply = (line) => { if (fd !== null) { try { fs.writeSync(fd, line + '\n'); } catch { drop(); } } };
+
+  // Device -> bridge: "@@VOICE <bytes>\n" + raw 16 kHz int16 PCM, and the lines
+  // "@@SEND <id>", "@@CANCEL <id>", "@@TARGET <thread id|latest>". Anything else is device logging.
   let lastRx = Date.now();
-  let waitingFrame = false;
-  const onData = async (chunk) => {
-    lastRx = Date.now();
-    if (process.env.BRIDGE_DEBUG) console.log(`serial rx ${chunk.length} bytes`);
-    rbuf = Buffer.concat([rbuf, chunk]);
+  const finishUpload = () => {
+    const pcm = Buffer.concat(upload.parts).subarray(0, upload.total);
+    rbuf = Buffer.from(Buffer.concat(upload.parts).subarray(upload.total));
+    upload = null;
+    voice.handleAudio(Buffer.from(pcm));
+  };
+  const parseLines = () => {
     for (;;) {
+      if (upload) return;
       const nl = rbuf.indexOf(10);
       if (nl < 0) { if (rbuf.length > 65536) rbuf = Buffer.alloc(0); return; }
-      waitingFrame = false;
-      const line = rbuf.subarray(0, nl).toString('latin1');
+      const line = rbuf.subarray(0, nl).toString('latin1').trim();
+      if (process.env.BRIDGE_DEBUG && line.startsWith('@@')) console.log('line:', line.slice(0, 60));
+      rbuf = Buffer.from(rbuf.subarray(nl + 1));
       if (line.startsWith('@@VOICE ')) {
-        const n = Number(line.slice(8));
-        if (process.env.BRIDGE_DEBUG) console.log(`${Date.now()} voice frame header: ${n} bytes, have ${rbuf.length - nl - 1}`);
-        if (rbuf.length < nl + 1 + n) { waitingFrame = true; return; } // wait for the rest of the audio
-        waitingFrame = false;
-        const pcm = Buffer.from(rbuf.subarray(nl + 1, nl + 1 + n));
-        rbuf = rbuf.subarray(nl + 1 + n);
-        voice.handleAudio(pcm);
-      } else {
-        rbuf = rbuf.subarray(nl + 1);
-        if (line.startsWith('@@SEND ')) voice.confirm(Number(line.slice(7)));
-        else if (line.startsWith('@@CANCEL ')) voice.cancel(Number(line.slice(9)));
-        else if (line.startsWith('@@TARGET ')) setTarget(line.slice(9).trim());
+        const total = Number(line.slice(8));
+        if (!(total > 0 && total <= 4_000_000)) continue;
+        // Raw PCM follows; parts are joined once at the end (re-joining per chunk was O(n^2)).
+        upload = { total, parts: [rbuf], got: rbuf.length, lastMs: Date.now() };
+        rbuf = Buffer.alloc(0);
+        if (upload.got >= total) { finishUpload(); continue; }
+        return;
       }
+      if (line.startsWith('@@SEND ')) voice.confirm(Number(line.slice(7)));
+      else if (line.startsWith('@@CANCEL ')) voice.cancel(Number(line.slice(9)));
+      else if (line.startsWith('@@TARGET ')) setTarget(line.slice(9).trim());
     }
   };
+  const onData = (chunk) => {
+    lastRx = Date.now();
+    if (upload) {
+      upload.parts.push(chunk);
+      upload.got += chunk.length;
+      upload.lastMs = lastRx;
+      if (upload.got >= upload.total) { finishUpload(); parseLines(); }
+      return;
+    }
+    rbuf = Buffer.concat([rbuf, chunk]);
+    parseLines();
+  };
+
+  // macOS keeps only ~1 KB of unread tty input and silently discards the rest, and Node's fs reads
+  // are too bursty to keep up with a 1 MB/s USB stream. A `cat` child reads the tty in a tight loop
+  // and hands us a pipe (64 KB, with back-pressure) instead.
   const open = () => {
     try {
       execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl'], { stdio: 'ignore' });
-      fd = fs.openSync(dev, 'r+');
-      const rs = fs.createReadStream(null, { fd, autoClose: false });
-      rs.on('data', onData);
-      rs.on('error', drop);
+      fd = fs.openSync(dev, 'w');
+      reader = spawn('cat', [dev], { stdio: ['ignore', 'pipe', 'ignore'] });
+      reader.stdout.on('data', onData);
+      reader.on('exit', () => { reader = null; drop(); });
       console.log(`serial -> ${dev}`);
     } catch { drop(); }
   };
   pushSerial = () => { if (fd === null || process.env.BRIDGE_NO_PUSH) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
-  // A voice frame that stops arriving (dropped bytes) must not swallow the frames that follow it.
+  // An upload that stops arriving (bytes lost on the way) must not swallow what follows it.
   setInterval(() => {
-    if (waitingFrame && Date.now() - lastRx > 2500) {
-      waitingFrame = false;
+    if (upload && Date.now() - upload.lastMs > 2500) {
+      voice.log(`incomplete upload: got ${upload.got} of ${upload.total} bytes`);
+      upload = null;
       rbuf = Buffer.alloc(0);
       voice.fail('upload incomplete, try again');
     }
-  }, 500);
+  }, 300);
   open();
   // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
   setInterval(() => (fd === null ? open() : pushSerial()), 3000);

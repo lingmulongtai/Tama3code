@@ -80,6 +80,7 @@ export function createVoice({ t3, token, getTarget, onChange }) {
 
   return {
     get state() { return state; },
+    log,
 
     async handleAudio(pcm16) {
       const id = ++seq;
