@@ -37,6 +37,11 @@ your Wi-Fi and the bridge URL (the bridge prints `device URL: ...` on start). Se
 sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
 
 ## Controls
-- Touch: wake; ring = next limit, pet = jump, elsewhere = pet looks there. BOOT short press: next screen.
-  BOOT hold: push-to-talk (not wired up yet). PWR once: screen off / on. PWR hold (~1 s): settings.
+- Touch: wake; pet = jump; the info lines at the bottom (reset time / battery / link) = next limit;
+  elsewhere the pet looks where you touch.
+- Swipe in from an edge: top = settings, right = chats, left = open pull requests. The opposite edge
+  (or a BOOT press) goes back. Lists scroll with a vertical drag.
+- Chats: tap one to read its latest messages; hold BOOT there to talk to that chat.
+- BOOT short press: usage bars / next page / back. BOOT hold: voice input (approve with SEND, or
+  QUEUE / STEER when the chat is busy). PWR once: screen off / on. PWR hold (~1 s): settings.
 - Sleep time is configurable in Settings (dims 10 s before the screen turns off).
