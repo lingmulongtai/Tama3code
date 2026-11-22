@@ -6,6 +6,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
 import { createVoice, isRunning } from './voice.mjs';
 import { pair, renewIn, TOKEN_FILE } from './pair.mjs';
+import { createRpc } from './t3rpc.mjs';
 
 const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
 const PORT = Number(process.env.PORT || 8787);
@@ -89,10 +90,63 @@ async function pollActivity() {
     .map((t) => ({
       id: t.id, title: t.title || '', status: t.status, activeRunId: t.activeRunId || null,
       modelSelection: t.modelSelection, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode,
+      updatedAt: t.updatedAt || '',
     }));
   voice.refresh(resolveTarget());
   state.activity = activity;
 }
+
+const rpc = createRpc(T3, token);
+
+// Open pull requests across the projects T3 knows (newest first), for the device's PR list.
+let prs = [];
+async function pollPrs() {
+  const v = await rpc('pullRequests.list', { state: 'open', involvement: 'all', limit: 30 }, 30000);
+  prs = v.entries
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 8)
+    .map((p) => ({
+      r: p.repository.split('/').pop().slice(0, 22), n: p.number, t: [...p.title].slice(0, 60).join(''),
+      c: p.isDraft ? 'draft' : p.checksState || '', m: p.mergeability === 'conflicting' ? 1 : 0, rv: p.viewerReviewRequested ? 1 : 0,
+    }));
+}
+(async () => { for (;;) { try { await pollPrs(); } catch (e) { console.error('prs:', e.message); } await new Promise((r) => setTimeout(r, 60000)); } })();
+
+// The last messages of one chat, as plain text, for the device's detail view. A projection can be
+// large, so it is fetched again only when the chat has changed.
+const detailCache = new Map(); // id -> { stamp, detail }
+const plain = (t) => t
+  .replace(/```[\s\S]*?```/g, '[code]')
+  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/`([^`]*)`/g, '$1')
+  .replace(/\*\*|__|^#+\s*/gm, '')
+  .replace(/\n{3,}/g, '\n\n')
+  .trim();
+async function detailOf(id) {
+  const live = liveThreads.find((t) => t.id === id);
+  const stamp = live?.updatedAt || '';
+  const hit = detailCache.get(id);
+  if (hit && stamp && hit.stamp === stamp) return { ...hit.detail, st: live.status };
+  const v = await rpc('orchestration.getThreadProjection', { threadId: id }, 20000);
+  const m = [];
+  let budget = 1400; // characters: keeps the JSON line well inside the device's buffers
+  for (const msg of [...v.messages].reverse()) {
+    if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+    let text = plain(msg.text || '');
+    if (!text) continue;
+    const chars = [...text];
+    const cap = Math.min(500, budget);
+    if (chars.length > cap) text = chars.slice(0, cap - 1).join('') + '…';
+    m.unshift([msg.role === 'user' ? 'u' : 'a', text]);
+    budget -= Math.min(chars.length, cap);
+    if (budget < 40 || m.length >= 12) break;
+  }
+  const detail = { id, t: [...(v.thread?.title || live?.title || '')].slice(0, 60).join(''), st: live?.status || '', m };
+  detailCache.set(id, { stamp, detail });
+  if (detailCache.size > 16) detailCache.delete(detailCache.keys().next().value);
+  return detail;
+}
+const threadById = (id) => (id && liveThreads.find((t) => t.id === id)) || undefined;
 
 (async () => { for (;;) { try { await pollActivity(); } catch (e) { console.error('activity:', e.message); } await new Promise((r) => setTimeout(r, 3000)); } })();
 
@@ -124,12 +178,16 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
   const send = (obj) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
-  if (u.pathname === '/state') return send({ ...state, voice: voiceOut(), threads: threadsOut(), target: targetMode });
+  if (u.pathname === '/state') return send({ ...slim(state), updatedAt: state.updatedAt });
+  if (u.pathname === '/thread') {
+    const tid = u.searchParams.get('id') || '';
+    return send({ detail: await detailOf(tid).catch((e) => ({ id: tid, err: String(e.message || e).slice(0, 60) })) });
+  }
   if (u.pathname === '/voice/target') { setTarget(u.searchParams.get('id') || 'latest'); return send({ threads: threadsOut(), target: targetMode, voice: voiceOut() }); }
   if (u.pathname === '/voice' && req.method === 'POST') {
     const chunks = [];
     for await (const c of req) chunks.push(c);
-    return send({ voice: await voice.handleAudio(Buffer.concat(chunks)).then(() => voiceOut()) });
+    return send({ voice: await voice.handleAudio(Buffer.concat(chunks), threadById(u.searchParams.get('to'))).then(() => voiceOut()) });
   }
   const id = Number(u.searchParams.get('id'));
   if (u.pathname === '/voice/send') return send({ voice: await voice.confirm(id, u.searchParams.get('mode') || 'auto').then(() => voiceOut()) });
@@ -137,7 +195,7 @@ http.createServer(async (req, res) => {
   res.writeHead(404).end();
 }).listen(PORT, '0.0.0.0', () => {
   console.log(`bridge on :${PORT} (key in .bridge-key)`);
-  // Paste one of these into the device's Wi-Fi setup form (PWR x2 -> Wi-Fi setup).
+  // Paste one of these into the device's Wi-Fi setup form (hold PWR -> Wi-Fi setup).
   for (const addrs of Object.values(os.networkInterfaces()))
     for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) console.log(`device URL: http://${a.address}:${PORT}/state?key=${key}`);
 });
@@ -156,7 +214,7 @@ function setTarget(id) {
 const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text.length > 480 ? voice.state.text.slice(0, 479) + '…' : voice.state.text, to: voice.state.to, run: voice.state.run, err: voice.state.err } : undefined);
 
 // Drop fields the firmware ignores so a line stays small.
-const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), threads: threadsOut(), target: targetMode, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
+const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), threads: threadsOut(), target: targetMode, prs, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
 
 // Dev mode: `node bridge.mjs --serial /dev/cu.usbmodemXXXX` pushes one JSON line every 3s over USB.
 let pushSerial = () => {};
@@ -177,10 +235,12 @@ if (si > 0) {
   const fnv1a = (buf) => { let h = 0x811c9dc5; for (const b of buf) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
 
   // Device -> bridge:
-  //   "@@VOICE <bytes>"                    start of a recording (16 kHz int16 PCM)
+  //   "@@VOICE <bytes> [thread id]"        start of a recording (16 kHz int16 PCM); with an id it
+  //                                        goes to that chat instead of the chosen one
   //   "@@C <seq> <len> <fnv1a hex>" + data  one 1 KB chunk
   //   "@@END <chunks>"                     all chunks sent; we answer "@@RESEND <seq...>" or "@@GOT"
   //   "@@SEND <id> [steer|queue]", "@@CANCEL <id>", "@@TARGET <thread id|latest|new>"
+  //   "@@DETAIL <thread id>"               we answer with a {"detail": ...} line
   // USB serial occasionally loses a few bytes; a damaged chunk fails its hash and is asked for again.
   const CHUNK = 1024;
   const finishIfComplete = () => {
@@ -193,7 +253,7 @@ if (si > 0) {
       const pcm = Buffer.concat(parts).subarray(0, upload.total);
       upload = null;
       reply('@@GOT');
-      voice.handleAudio(Buffer.from(pcm));
+      voice.handleAudio(Buffer.from(pcm), threadById(upload.to));
       return true;
     }
     if (++upload.rounds > 5) {
@@ -229,7 +289,7 @@ if (si > 0) {
       const f = line.split(' ');
       if (f[0] === '@@VOICE') {
         const total = Number(f[1]);
-        if (total > 0 && total <= 4_000_000) upload = { total, n: Math.ceil(total / CHUNK), chunks: new Map(), lastMs: Date.now(), rounds: 0 };
+        if (total > 0 && total <= 4_000_000) upload = { total, n: Math.ceil(total / CHUNK), chunks: new Map(), lastMs: Date.now(), rounds: 0, to: f[2] };
       } else if (f[0] === '@@C') {
         const len = Number(f[2]);
         if (upload && len > 0 && len <= 4096) { pending = { seq: Number(f[1]), len, hash: parseInt(f[3], 16) >>> 0 }; upload.lastMs = Date.now(); }
@@ -238,6 +298,7 @@ if (si > 0) {
       } else if (f[0] === '@@SEND') voice.confirm(Number(f[1]), f[2] || 'auto');
       else if (f[0] === '@@CANCEL') voice.cancel(Number(f[1]));
       else if (f[0] === '@@TARGET') setTarget((f[1] || '').trim());
+      else if (f[0] === '@@DETAIL') detailOf((f[1] || '').trim()).then((detail) => reply(JSON.stringify({ detail })), (e) => reply(JSON.stringify({ detail: { id: f[1], err: String(e.message || e).slice(0, 60) } })));
     }
   };
   const onData = (chunk) => {
