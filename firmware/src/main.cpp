@@ -534,38 +534,67 @@ static char vText[1536], vTo[64], vErr[64];
 static uint8_t vRun = 0;  // chosen chat is working now: offer QUEUE / STEER instead of SEND
 static const uint32_t VOICE_CONFIRM_MS = 3000;
 
-static const uint8_t *JP_FONT = u8g2_font_b12_t_japanese2;  // 12 px, small enough for long prompts
+static const uint8_t *JP_FONT = u8g2_font_b16_t_japanese3;  // 16 px at 1x: crisp, and the most kanji
 static const int JP_LINE_H = 21, V_VISIBLE = 11, V_TEXT_X = 93, V_TEXT_W = 280, V_TEXT_Y = 92;
 static int vLineStart[96], vLineLen[96], vNLines = 0, vScroll = 0;
 
+// Every Japanese draw and measurement goes through this: the pixel font leaves its 2x/4x text size
+// behind, which used to blow the 16 px glyphs up (and make lines overlap).
+static void jpFont() {
+  cv->setFont(JP_FONT);
+  cv->setTextSize(1);
+  cv->setUTF8Print(true);
+}
+
 // Japanese text (UTF-8). (x, y) = top-left.
 static void jt(const char *s, int x, int y, uint16_t color) {
-  cv->setFont(JP_FONT);
-  cv->setUTF8Print(true);
+  jpFont();
   cv->setTextColor(color);
-  cv->setCursor(x, y + 12);
+  cv->setCursor(x, y + 14);
   cv->print(s);
   cv->setUTF8Print(false);
 }
 
 static int utf8Len(uint8_t c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
 
-// Width of one UTF-8 glyph in the current font (measured, so lines never overflow or overlap).
+// Advance of one UTF-8 glyph in the current font: the bounds of "gg" minus those of "g" (a glyph's
+// own bounds are narrower than the step to the next one, which made lines overflow their boxes).
 static int glyphW(const char *p, int cl) {
-  char b[5];
+  static int spaceW = -1;
+  char b[10];
+  int16_t x1, y1;
+  uint16_t w1, w2, h;
+  if (p[0] == ' ') {
+    if (spaceW < 0) {
+      cv->getTextBounds("a a", 0, 0, &x1, &y1, &w2, &h);
+      cv->getTextBounds("aa", 0, 0, &x1, &y1, &w1, &h);
+      spaceW = w2 > w1 ? w2 - w1 : 4;
+    }
+    return spaceW;
+  }
   memcpy(b, p, cl);
+  memcpy(b + cl, p, cl);
   b[cl] = 0;
-  if (b[0] == ' ') return 4;
+  cv->getTextBounds(b, 0, 0, &x1, &y1, &w1, &h);
+  b[cl] = p[0];
+  b[2 * cl] = 0;
+  cv->getTextBounds(b, 0, 0, &x1, &y1, &w2, &h);
+  return w1 && w2 > w1 ? w2 - w1 : 7;
+}
+
+// Japanese text centred on cx.
+static void jtc(const char *s, int cx, int y, uint16_t color) {
+  jpFont();
   int16_t x1, y1;
   uint16_t w, h;
-  cv->getTextBounds(b, 0, 0, &x1, &y1, &w, &h);
-  return (w ? w : 6) + 1;
+  cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  cv->setUTF8Print(false);
+  jt(s, cx - (x1 + (int)w) / 2, y, color);
 }
 
 // Wrap vText once, when it arrives (not every frame).
 static void wrapVoiceText() {
-  cv->setFont(JP_FONT);
-  cv->setUTF8Print(true);
+  jpFont();
   int i = 0, len = strlen(vText), n = 0;
   while (i < len && n < 96) {
     int start = i, w = 0, end = i;
@@ -589,8 +618,7 @@ static void wrapVoiceText() {
 }
 
 static void fitLine(const char *s, int maxW, char *out, size_t cap) {
-  cv->setFont(JP_FONT);
-  cv->setUTF8Print(true);
+  jpFont();
   int i = 0, w = 0, len = strlen(s);
   while (i < len) {
     int cl = utf8Len(s[i]);
@@ -666,7 +694,7 @@ static void drawVoice() {
     pt("tap to cancel", CX, 392, 2, P_DIM);
   } else {
     if (vRun) {
-      jt("QUEUE=次に実行  STEER=軌道修正", V_TEXT_X + 6, 332, P_DIM);
+      jtc("QUEUE=次に実行  STEER=軌道修正", CX, 332, P_DIM);
       drawButton(BTN3_X[0], BTN3_W, "CANCEL", P_TRACK, P_RED);
       drawButton(BTN3_X[1], BTN3_W, "QUEUE", RGB565(44, 110, 72), 0);
       drawButton(BTN3_X[2], BTN3_W, "STEER", RGB565(150, 84, 52), 0);
