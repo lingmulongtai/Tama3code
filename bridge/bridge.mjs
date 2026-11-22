@@ -20,12 +20,12 @@ const compact = (config) => ({
   activity,
   serverTime: config.serverTime,
   providers: (config.providers || [])
-    .filter((p) => p.enabled && p.usageLimits?.windows?.length)
+    .filter((p) => p.enabled && p.usageLimits && (p.usageLimits.windows?.length || (p.usageLimits.unavailable && p.usageLimits.unavailable.reason !== 'unsupported')))
     .map((p) => ({
       id: p.instanceId, name: p.displayName, status: p.status,
-      windows: p.usageLimits.windows.map((w) => ({
+      windows: (p.usageLimits.windows?.length ? p.usageLimits.windows : [{ kind: 'na', label: '', usedPercent: -1, resetsAt: null }]).map((w) => ({
         kind: w.kind, label: w.label, used: w.usedPercent, resetsAt: w.resetsAt, mins: w.windowDurationMins,
-        resetIn: Math.max(0, Math.floor((Date.parse(w.resetsAt) - Date.now()) / 1000)),
+        resetIn: w.resetsAt ? Math.max(0, Math.floor((Date.parse(w.resetsAt) - Date.now()) / 1000)) : 0,
       })),
     })),
 });
