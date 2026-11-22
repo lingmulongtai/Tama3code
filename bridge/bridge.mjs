@@ -14,6 +14,12 @@ const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.met
 let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
 let activity = 'idle';
 
+const SHORT_PROVIDER = { Antigravity: 'AG' };
+const shortName = (n) => SHORT_PROVIDER[n] || (n.length > 8 ? n.slice(0, 8) : n);
+const shortLabel = (l) => (l || '')
+  .replace('Claude & GPT (shared)', 'C+GPT').replace('Gemini 4 Argon', 'Gem4')
+  .replace(/\s*·\s*/g, ' ').replace('5-hour', '5h').trim();
+
 const compact = (config) => ({
   ok: true,
   updatedAt: Date.now(),
@@ -22,9 +28,9 @@ const compact = (config) => ({
   providers: (config.providers || [])
     .filter((p) => p.enabled && p.usageLimits && (p.usageLimits.windows?.length || (p.usageLimits.unavailable && p.usageLimits.unavailable.reason !== 'unsupported')))
     .map((p) => ({
-      id: p.instanceId, name: p.displayName, status: p.status,
+      id: p.instanceId, name: shortName(p.displayName), status: p.status,
       windows: (p.usageLimits.windows?.length ? p.usageLimits.windows : [{ kind: 'na', label: '', usedPercent: -1, resetsAt: null }]).map((w) => ({
-        kind: w.kind, label: w.label, used: w.usedPercent, resetsAt: w.resetsAt, mins: w.windowDurationMins,
+        kind: w.kind, label: shortLabel(w.label), used: w.usedPercent, resetsAt: w.resetsAt, mins: w.windowDurationMins,
         resetIn: w.resetsAt ? Math.max(0, Math.floor((Date.parse(w.resetsAt) - Date.now()) / 1000)) : 0,
       })),
     })),
