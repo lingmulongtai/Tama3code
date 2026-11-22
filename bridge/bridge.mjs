@@ -4,7 +4,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
-import { createVoice } from './voice.mjs';
+import { createVoice, isRunning } from './voice.mjs';
 
 const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
 const PORT = Number(process.env.PORT || 8787);
@@ -15,11 +15,13 @@ const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.met
 
 let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
 let activity = 'idle';
-let liveThreads = []; // live T3 threads, most recently used first: { id, title, status }
+let liveThreads = []; // live T3 threads, most recently used first
 const TARGET_FILE = new URL('.voice-target', import.meta.url);
-let targetMode = 'latest'; // 'latest' or a thread id chosen on the device
+let targetMode = 'latest'; // 'latest', 'new' (a new chat without a project) or a thread id chosen on the device
 try { targetMode = fs.readFileSync(TARGET_FILE, 'utf8').trim() || 'latest'; } catch {}
-const resolveTarget = () => (targetMode !== 'latest' && liveThreads.find((t) => t.id === targetMode)) || liveThreads[0] || null;
+const NEW_CHAT = { id: 'new', isNew: true, title: '新しいチャット', status: 'idle' };
+const resolveTarget = () => (targetMode === 'new' ? NEW_CHAT : null)
+  || (targetMode !== 'latest' && liveThreads.find((t) => t.id === targetMode)) || liveThreads[0] || null;
 
 const SHORT_PROVIDER = { Antigravity: 'AG' };
 const shortName = (n) => SHORT_PROVIDER[n] || (n.length > 8 ? n.slice(0, 8) : n);
@@ -76,7 +78,11 @@ async function pollActivity() {
   liveThreads = snap.threads
     .filter((t) => !t.archivedAt && !t.deletedAt)
     .sort((a, b) => stamp(b) - stamp(a))
-    .map((t) => ({ id: t.id, title: t.title || '', status: t.status }));
+    .map((t) => ({
+      id: t.id, title: t.title || '', status: t.status, activeRunId: t.activeRunId || null,
+      modelSelection: t.modelSelection, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode,
+    }));
+  voice.refresh(resolveTarget());
   state.activity = activity;
 }
 
@@ -118,7 +124,7 @@ http.createServer(async (req, res) => {
     return send({ voice: await voice.handleAudio(Buffer.concat(chunks)).then(() => voiceOut()) });
   }
   const id = Number(u.searchParams.get('id'));
-  if (u.pathname === '/voice/send') return send({ voice: await voice.confirm(id).then(() => voiceOut()) });
+  if (u.pathname === '/voice/send') return send({ voice: await voice.confirm(id, u.searchParams.get('mode') || 'auto').then(() => voiceOut()) });
   if (u.pathname === '/voice/cancel') { voice.cancel(id); return send({ voice: voiceOut() }); }
   res.writeHead(404).end();
 }).listen(PORT, '0.0.0.0', () => {
@@ -128,16 +134,18 @@ http.createServer(async (req, res) => {
     for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) console.log(`device URL: http://${a.address}:${PORT}/state?key=${key}`);
 });
 
-const voice = createVoice({ t3: T3, token, getTarget: resolveTarget, onChange: () => pushSerial() });
-const RUNNING = ['preparing', 'queued', 'starting', 'running', 'waiting'];
-const threadsOut = () => liveThreads.slice(0, 8).map((t) => ({ id: t.id, t: [...t.title].slice(0, 36).join(''), r: RUNNING.includes(t.status) ? 1 : 0 }));
+const voice = createVoice({
+  t3: T3, token, getTarget: resolveTarget, getTemplate: () => liveThreads[0] || null,
+  onChange: () => pushSerial(), onCreated: (threadId) => setTarget(threadId),
+});
+const threadsOut = () => liveThreads.slice(0, 8).map((t) => ({ id: t.id, t: [...t.title].slice(0, 36).join(''), r: isRunning(t) ? 1 : 0 }));
 function setTarget(id) {
-  targetMode = id && id !== 'latest' ? id : 'latest';
+  targetMode = id && id !== 'latest' ? id : 'latest'; // 'new' passes through
   try { fs.writeFileSync(TARGET_FILE, targetMode); } catch {}
   voice.retarget(resolveTarget());
   pushSerial();
 }
-const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text.length > 480 ? voice.state.text.slice(0, 479) + '…' : voice.state.text, to: voice.state.to, err: voice.state.err } : undefined);
+const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text.length > 480 ? voice.state.text.slice(0, 479) + '…' : voice.state.text, to: voice.state.to, run: voice.state.run, err: voice.state.err } : undefined);
 
 // Drop fields the firmware ignores so a line stays small.
 const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), threads: threadsOut(), target: targetMode, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
@@ -149,57 +157,84 @@ if (si > 0) {
   const dev = process.argv[si + 1];
   let fd = null;
   let rbuf = Buffer.alloc(0);
-  let upload = null; // voice upload being assembled: { total, parts, got, next, lastMs }
   let reader = null;
+  let upload = null; // { total, n, chunks: Map(seq -> Buffer), lastMs, rounds }
+  let pending = null; // chunk header waiting for its payload: { seq, len, hash }
   const drop = () => {
     if (reader) { try { reader.kill(); } catch {} reader = null; }
     if (fd !== null) { try { fs.closeSync(fd); } catch {} fd = null; }
-    rbuf = Buffer.alloc(0); upload = null;
+    rbuf = Buffer.alloc(0); upload = null; pending = null;
   };
   const reply = (line) => { if (fd !== null) { try { fs.writeSync(fd, line + '\n'); } catch { drop(); } } };
+  const fnv1a = (buf) => { let h = 0x811c9dc5; for (const b of buf) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
 
-  // Device -> bridge: "@@VOICE <bytes>\n" + raw 16 kHz int16 PCM, and the lines
-  // "@@SEND <id>", "@@CANCEL <id>", "@@TARGET <thread id|latest>". Anything else is device logging.
-  let lastRx = Date.now();
-  const finishUpload = () => {
-    const pcm = Buffer.concat(upload.parts).subarray(0, upload.total);
-    rbuf = Buffer.from(Buffer.concat(upload.parts).subarray(upload.total));
-    upload = null;
-    voice.handleAudio(Buffer.from(pcm));
+  // Device -> bridge:
+  //   "@@VOICE <bytes>"                    start of a recording (16 kHz int16 PCM)
+  //   "@@C <seq> <len> <fnv1a hex>" + data  one 1 KB chunk
+  //   "@@END <chunks>"                     all chunks sent; we answer "@@RESEND <seq...>" or "@@GOT"
+  //   "@@SEND <id> [steer|queue]", "@@CANCEL <id>", "@@TARGET <thread id|latest|new>"
+  // USB serial occasionally loses a few bytes; a damaged chunk fails its hash and is asked for again.
+  const CHUNK = 1024;
+  const finishIfComplete = () => {
+    if (!upload) return true;
+    const missing = [];
+    for (let i = 0; i < upload.n; i++) if (!upload.chunks.has(i)) missing.push(i);
+    if (!missing.length) {
+      const parts = [];
+      for (let i = 0; i < upload.n; i++) parts.push(upload.chunks.get(i));
+      const pcm = Buffer.concat(parts).subarray(0, upload.total);
+      upload = null;
+      reply('@@GOT');
+      voice.handleAudio(Buffer.from(pcm));
+      return true;
+    }
+    if (++upload.rounds > 5) {
+      voice.log(`upload failed: ${missing.length} chunks still missing`);
+      upload = null;
+      voice.fail('upload incomplete, try again');
+      return true;
+    }
+    voice.log(`asking again for ${missing.length} chunk(s)`);
+    upload.lastMs = Date.now();
+    reply(`@@RESEND ${missing.slice(0, 120).join(' ')}`);
+    return false;
   };
-  const parseLines = () => {
+  const parse = () => {
     for (;;) {
-      if (upload) return;
-      const nl = rbuf.indexOf(10);
-      if (nl < 0) { if (rbuf.length > 65536) rbuf = Buffer.alloc(0); return; }
-      const line = rbuf.subarray(0, nl).toString('latin1').trim();
-      if (process.env.BRIDGE_DEBUG && line.startsWith('@@')) console.log('line:', line.slice(0, 60));
-      rbuf = Buffer.from(rbuf.subarray(nl + 1));
-      if (line.startsWith('@@VOICE ')) {
-        const total = Number(line.slice(8));
-        if (!(total > 0 && total <= 4_000_000)) continue;
-        // Raw PCM follows; parts are joined once at the end (re-joining per chunk was O(n^2)).
-        upload = { total, parts: [rbuf], got: rbuf.length, lastMs: Date.now() };
-        rbuf = Buffer.alloc(0);
-        if (upload.got >= total) { finishUpload(); continue; }
-        return;
+      if (pending) {
+        if (rbuf.length < pending.len) return;
+        const data = rbuf.subarray(0, pending.len);
+        rbuf = rbuf.subarray(pending.len);
+        const testDrop = Number(process.env.BRIDGE_TEST_DROP || 0) > Math.random(); // exercise the re-request path
+        if (!testDrop && upload && pending.seq < upload.n && fnv1a(data) === pending.hash) upload.chunks.set(pending.seq, Buffer.from(data));
+        pending = null;
+        continue;
       }
-      if (line.startsWith('@@SEND ')) voice.confirm(Number(line.slice(7)));
-      else if (line.startsWith('@@CANCEL ')) voice.cancel(Number(line.slice(9)));
-      else if (line.startsWith('@@TARGET ')) setTarget(line.slice(9).trim());
+      const nl = rbuf.indexOf(10);
+      if (nl < 0) { if (rbuf.length > 65536) rbuf = rbuf.subarray(rbuf.length - 1024); return; }
+      let line = rbuf.subarray(0, nl).toString('latin1');
+      rbuf = rbuf.subarray(nl + 1);
+      const at = line.lastIndexOf('@@'); // resync: a header may follow the remains of a damaged chunk
+      if (at < 0) continue;
+      line = line.slice(at).trim();
+      if (process.env.BRIDGE_DEBUG && !line.startsWith('@@C ')) console.log('line:', line.slice(0, 60));
+      const f = line.split(' ');
+      if (f[0] === '@@VOICE') {
+        const total = Number(f[1]);
+        if (total > 0 && total <= 4_000_000) upload = { total, n: Math.ceil(total / CHUNK), chunks: new Map(), lastMs: Date.now(), rounds: 0 };
+      } else if (f[0] === '@@C') {
+        const len = Number(f[2]);
+        if (upload && len > 0 && len <= 4096) { pending = { seq: Number(f[1]), len, hash: parseInt(f[3], 16) >>> 0 }; upload.lastMs = Date.now(); }
+      } else if (f[0] === '@@END') {
+        finishIfComplete();
+      } else if (f[0] === '@@SEND') voice.confirm(Number(f[1]), f[2] || 'auto');
+      else if (f[0] === '@@CANCEL') voice.cancel(Number(f[1]));
+      else if (f[0] === '@@TARGET') setTarget((f[1] || '').trim());
     }
   };
   const onData = (chunk) => {
-    lastRx = Date.now();
-    if (upload) {
-      upload.parts.push(chunk);
-      upload.got += chunk.length;
-      upload.lastMs = lastRx;
-      if (upload.got >= upload.total) { finishUpload(); parseLines(); }
-      return;
-    }
-    rbuf = Buffer.concat([rbuf, chunk]);
-    parseLines();
+    rbuf = rbuf.length ? Buffer.concat([rbuf, chunk]) : chunk;
+    parse();
   };
 
   // macOS keeps only ~1 KB of unread tty input and silently discards the rest, and Node's fs reads
@@ -216,14 +251,9 @@ if (si > 0) {
     } catch { drop(); }
   };
   pushSerial = () => { if (fd === null || process.env.BRIDGE_NO_PUSH) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
-  // An upload that stops arriving (bytes lost on the way) must not swallow what follows it.
+  // If the end marker or chunks stop coming, ask for whatever is still missing.
   setInterval(() => {
-    if (upload && Date.now() - upload.lastMs > 2500) {
-      voice.log(`incomplete upload: got ${upload.got} of ${upload.total} bytes`);
-      upload = null;
-      rbuf = Buffer.alloc(0);
-      voice.fail('upload incomplete, try again');
-    }
+    if (upload && Date.now() - upload.lastMs > 2000) { pending = null; finishIfComplete(); }
   }, 300);
   open();
   // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
