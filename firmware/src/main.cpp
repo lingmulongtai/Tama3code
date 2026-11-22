@@ -164,6 +164,7 @@ static Screen screen = HOME;
 static int usagePage = 0;  // which page of usage bars
 static int sel = 0;        // item shown on the home page
 static bool pttHeld = false;
+static float holdFrac = -1;  // PWR hold progress (0..1) toward opening settings, -1 = not holding
 static bool dirty = true;  // static layer needs redrawing
 static void composePet();
 
@@ -292,7 +293,8 @@ static void drawHome(const Data &d) {
   sel %= d.n;
   const Item &a = d.items[sel];
   bool na = a.used < 0;
-  drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_ORANGE : 0);
+  if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE);  // countdown to settings
+  else drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_ORANGE : 0);
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
@@ -302,7 +304,8 @@ static void drawHome(const Data &d) {
   pt(pc, CX, 50, 4, na ? P_DIM : leftColor(dispLeft));
   if (na) snprintf(bot, sizeof bot, "unavailable");
   else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "resets in %s", rem); }
-  pt(bot, CX, 392, 2, P_DIM);
+  if (holdFrac >= 0) pt("HOLD: SETTINGS", CX, 392, 2, P_WHITE);
+  else pt(bot, CX, 392, 2, P_DIM);
   drawStatus(412);
 
   // pips: which limit is shown
@@ -464,7 +467,7 @@ static void drawStatic() {
   cv->fillScreen(C_BLACK);
   switch (screen) {
     case HOME: drawHome(d); break;
-    case BARS: drawBars(d); break;
+    case BARS: drawBars(d); if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE); break;
     case SETTINGS: drawSettings(); break;
     case SETUP: drawSetup(); break;
   }
@@ -579,15 +582,17 @@ static TouchDrvCST92xx touch;
 static XPowersPMU pmu;
 static bool pmuOk = false;
 
-struct PwrEvents { bool any, shortPress, longPress; };
+struct PwrEvents { bool any, shortPress, longPress, pos, neg; };
 static PwrEvents pwrPoll() {
-  PwrEvents e{false, false, false};
+  PwrEvents e{false, false, false, false, false};
   if (!pmuOk) return e;
   pmu.getIrqStatus();
   bool pos = pmu.isPekeyPositiveIrq(), neg = pmu.isPekeyNegativeIrq();
   bool lng = pmu.isPekeyLongPressIrq();
   e.shortPress = pmu.isPekeyShortPressIrq();
   e.longPress = lng;
+  e.pos = pos;
+  e.neg = neg;
   e.any = pos || neg || lng || e.shortPress;
   if (e.any) pmu.clearIrqStatus();
   return e;
@@ -775,13 +780,18 @@ void loop() {
 
   // PWR button: single press sleeps at once, holding (~1 s) opens settings. Asleep -> any press wakes
   // (a hold from sleep wakes into the home screen; the long-press event itself is ignored then).
-  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrSleptMs = 0;
+  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrSleptMs = 0, pwrHoldStart = 0;
+  static bool pwrHolding = false;
   if (now - lastPwrPollMs > 25) {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
       if (e.any && now - pwrSleptMs > 400) { wake(); pwrWokeMs = now; dirty = true; }
     } else if (now - pwrWokeMs > 1200 && now - pwrSleptMs > 1200) {
+      // Track the hold: the first key edge starts it, the next ends it (short press = both in one poll).
+      if (e.pos != e.neg) { if (!pwrHolding) { pwrHolding = true; pwrHoldStart = now; } else pwrHolding = false; }
+      else if (e.pos && e.neg) pwrHolding = false;
+      if (e.longPress || e.shortPress || now - pwrHoldStart > 2500) pwrHolding = false;
       if (e.longPress) {
         wake();
         if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
@@ -793,6 +803,13 @@ void loop() {
         else { pwrSleptMs = now; setPower(SLEEP); }
       }
     }
+  }
+
+  {
+    float hf = -1;
+    if (pwrHolding && power != SLEEP && now - pwrHoldStart > 400) hf = fminf(1.0f, (now - pwrHoldStart - 400) / 600.0f);  // ring appears after 400 ms so a plain press stays quiet
+    if (hf >= 0 || holdFrac >= 0) dirty = true;
+    holdFrac = hf;
   }
 
   // Battery / USB power (cheap I2C reads). Plugging in USB or starting to charge plays a short effect.
