@@ -251,9 +251,10 @@ if (si > 0) {
       const parts = [];
       for (let i = 0; i < upload.n; i++) parts.push(upload.chunks.get(i));
       const pcm = Buffer.concat(parts).subarray(0, upload.total);
+      const to = upload.to;
       upload = null;
       reply('@@GOT');
-      voice.handleAudio(Buffer.from(pcm), threadById(upload.to));
+      voice.handleAudio(Buffer.from(pcm), threadById(to));
       return true;
     }
     if (++upload.rounds > 5) {
