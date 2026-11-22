@@ -7,6 +7,8 @@
 
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
+#define XPOWERS_CHIP_AXP2101
+#include "XPowersLib.h"
 #include "pin_config.h"
 
 #if __has_include("secrets.h")
@@ -234,12 +236,16 @@ static void stepAnimation(uint32_t now, const char *act) {
 // ---------------------------------------------------------------- input
 static TouchDrvCST92xx touch;
 
-static bool pwrPressed() {
-  Wire.beginTransmission(TCA9554_ADDR);
-  Wire.write((uint8_t)0x00);  // input port register
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint8_t)TCA9554_ADDR, (uint8_t)1) != 1) return false;
-  return Wire.read() & (1 << TCA_PWR_BIT);
+// PWR button goes through the AXP2101 PMIC: poll its IRQ status for a short press.
+static XPowersPMU pmu;
+static bool pmuOk = false;
+
+static bool pwrShortPress() {
+  if (!pmuOk) return false;
+  pmu.getIrqStatus();
+  bool pressed = pmu.isPekeyShortPressIrq();
+  if (pressed) pmu.clearIrqStatus();
+  return pressed;
 }
 
 // ---------------------------------------------------------------- power / sleep
@@ -282,7 +288,19 @@ void setup() {
   pinMode(BOOT_PIN, INPUT_PULLUP);
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(400000);
+  pmuOk = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  if (pmuOk) {
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.clearIrqStatus();
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+  } else Serial.println("PMU not found");
 
+  Serial.print("i2c devices:");
+  for (uint8_t a = 8; a < 120; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", a);
+  }
+  Serial.println();
   if (!gfx->begin()) Serial.println("gfx begin failed");
   gfx->setBrightness(BRIGHT);
   cv = new Arduino_Canvas(W, H, gfx, 0, 0);
@@ -308,8 +326,8 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t lastVersion = ~0u, lastStaticMs = 0, lastTouchMs = 0, bootDownMs = 0, pwrDownMs = 0;
-  static bool touchDown = false, bootDown = false, pwrDown = false;
+  static uint32_t lastVersion = ~0u, lastStaticMs = 0, lastTouchMs = 0, bootDownMs = 0;
+  static bool touchDown = false, bootDown = false;
   static String line;
   uint32_t now = millis();
 
@@ -345,12 +363,11 @@ void loop() {
     lastStaticMs = 0;
   }
 
-  // PWR button: short press toggles screen sleep (hold ~6s still powers off via the PMIC).
-  bool pwr = pwrPressed();
-  if (pwr && !pwrDown) { pwrDown = true; pwrDownMs = now; }
-  if (!pwr && pwrDown) {
-    pwrDown = false;
-    if (now - pwrDownMs < 1500) { if (power == SLEEP) wake(); else setPower(SLEEP); }
+  // PWR button: short press toggles screen sleep (a ~6 s hold still powers off via the PMIC).
+  static uint32_t lastPwrPollMs = 0;
+  if (now - lastPwrPollMs > 50) {
+    lastPwrPollMs = now;
+    if (pwrShortPress()) { if (power == SLEEP) wake(); else setPower(SLEEP); }
   }
 
   // Idle dimming / screen off.

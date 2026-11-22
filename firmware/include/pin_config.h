@@ -16,5 +16,3 @@
 #define TP_RESET 40
 
 #define BOOT_PIN 0          // BOOT button, active low
-#define TCA9554_ADDR 0x20   // I/O expander
-#define TCA_PWR_BIT 4       // EXIO4 = conditioned PWR button, high while pressed
