@@ -96,6 +96,7 @@ struct Data {
   char vtext[1536] = "";
   char vto[64] = "";
   char verr[64] = "";
+  uint8_t vrun = 0;  // the chosen chat is working right now (steer / queue choice)
   struct Thr { char id[64]; char title[48]; uint8_t run; } thr[8];
   uint8_t nThr = 0;
   char target[64] = "latest";  // chosen chat id on the bridge, or "latest"
@@ -148,6 +149,7 @@ static void applyJson(const char *json, uint8_t src) {
     strlcpy(d.vtext, v["text"] | "", sizeof d.vtext);
     strlcpy(d.vto, v["to"] | "", sizeof d.vto);
     strlcpy(d.verr, v["err"] | "", sizeof d.verr);
+    d.vrun = v["run"] | 0;
   }
   portENTER_CRITICAL(&dataMux);
   data = d;
@@ -397,7 +399,8 @@ static void drawSettings() {
   char sendToLabel[16] = "latest";
   {
     portENTER_CRITICAL(&dataMux);
-    if (strcmp(data.target, "latest")) strlcpy(sendToLabel, "chosen", sizeof sendToLabel);
+    if (!strcmp(data.target, "new")) strlcpy(sendToLabel, "new chat", sizeof sendToLabel);
+    else if (strcmp(data.target, "latest")) strlcpy(sendToLabel, "chosen", sizeof sendToLabel);
     portEXIT_CRITICAL(&dataMux);
   }
   char rows[SET_ROWS][32];
@@ -517,6 +520,7 @@ enum VState { V_NONE, V_REC, V_UP, V_TEXT, V_SENDING, V_DONE, V_ERR };
 static VState vs = V_NONE;
 static uint32_t vsMs = 0, vId = 0, vBaseId = 0;
 static char vText[1536], vTo[64], vErr[64];
+static uint8_t vRun = 0;  // chosen chat is working now: offer QUEUE / STEER instead of SEND
 static const uint32_t VOICE_CONFIRM_MS = 3000;
 
 static const uint8_t *JP_FONT = u8g2_font_b12_t_japanese2;  // 12 px, small enough for long prompts
@@ -589,7 +593,14 @@ static void fitLine(const char *s, int maxW, char *out, size_t cap) {
   cv->setUTF8Print(false);
 }
 
-static const int BTN_Y = 360, BTN_H = 36, BTN_W = 104, BTN_CANCEL_X = 118, BTN_SEND_X = 244;
+static const int BTN_Y = 354, BTN_H = 34, BTN_W = 104, BTN_CANCEL_X = 118, BTN_SEND_X = 244;
+// three buttons when the chat is busy: CANCEL / QUEUE (run after the current turn) / STEER (redirect it)
+static const int BTN3_W = 80, BTN3_X[3] = {103, 193, 283};
+static void drawButton(int x, int w, const char *label, uint16_t fill, uint16_t edge) {
+  cv->fillRect(x, BTN_Y, w, BTN_H, fill);
+  if (edge) cv->fillRect(x, BTN_Y, 4, BTN_H, edge);
+  pt(label, x + w / 2 + (edge ? 2 : 0), BTN_Y + 10, 2, P_WHITE);
+}
 static int maxVoiceScroll() { return vNLines > V_VISIBLE ? vNLines - V_VISIBLE : 0; }
 
 static void drawVoice() {
@@ -618,8 +629,9 @@ static void drawVoice() {
   }
   char to[96], tl[96];
   snprintf(to, sizeof to, "> %s", vTo);
-  fitLine(to, V_TEXT_W, tl, sizeof tl);
+  fitLine(to, vRun ? V_TEXT_W - 52 : V_TEXT_W, tl, sizeof tl);
   jt(tl, V_TEXT_X, 58, P_DIM);
+  if (vRun) jt("作業中", V_TEXT_X + V_TEXT_W - 44, 58, P_ORANGE);  // the chosen chat is working
   cv->drawFastHLine(V_TEXT_X, 78, V_TEXT_W, P_TRACK);  // header rule (tap the title to change the chat)
 
   for (int r = 0; r < V_VISIBLE; r++) {
@@ -642,11 +654,15 @@ static void drawVoice() {
   if (cfg.voiceAuto) {
     pt("tap to cancel", CX, 392, 2, P_DIM);
   } else {
-    cv->fillRect(BTN_CANCEL_X, BTN_Y, BTN_W, BTN_H, P_TRACK);
-    cv->fillRect(BTN_CANCEL_X, BTN_Y, 4, BTN_H, P_RED);
-    pt("CANCEL", BTN_CANCEL_X + BTN_W / 2 + 2, BTN_Y + 11, 2, P_WHITE);
-    cv->fillRect(BTN_SEND_X, BTN_Y, BTN_W, BTN_H, RGB565(44, 110, 72));
-    pt("SEND", BTN_SEND_X + BTN_W / 2, BTN_Y + 11, 2, P_WHITE);
+    if (vRun) {
+      jt("QUEUE=次に実行  STEER=軌道修正", V_TEXT_X + 6, 332, P_DIM);
+      drawButton(BTN3_X[0], BTN3_W, "CANCEL", P_TRACK, P_RED);
+      drawButton(BTN3_X[1], BTN3_W, "QUEUE", RGB565(44, 110, 72), 0);
+      drawButton(BTN3_X[2], BTN3_W, "STEER", RGB565(150, 84, 52), 0);
+    } else {
+      drawButton(BTN_CANCEL_X, BTN_W, "CANCEL", P_TRACK, P_RED);
+      drawButton(BTN_SEND_X, BTN_W, "SEND", RGB565(44, 110, 72), 0);
+    }
   }
 }
 
@@ -805,6 +821,7 @@ static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
 static void setPower(Power p) {
   if (p == power) return;
+  if (p == AWAKE && power != AWAKE) { dispLeft = 0; dirty = true; }  // gauge grows back in, like a boot animation
   if (power == SLEEP) gfx->displayOn();
   power = p;
   if (p == AWAKE) applyBrightness();
@@ -863,11 +880,35 @@ static bool bridgeUrl(const char *path, uint32_t id, String &out, const char *sa
 // Serial uploads run inline on the main loop: written from another task, HWCDC lost ~1% of the bytes
 // (a 10 s dump from the loop arrives intact). Wi-Fi uploads use HTTP from a task.
 static volatile bool serialUploadPending = false;
+static const size_t UP_CHUNK = 1024;
+static void sendChunk(uint32_t seq) {
+  size_t bytes = micSamples() * 2, o = (size_t)seq * UP_CHUNK;
+  if (o >= bytes) return;
+  const uint8_t *d = (const uint8_t *)micData() + o;
+  size_t n = min(UP_CHUNK, bytes - o);
+  uint32_t h = 0x811c9dc5;
+  for (size_t i = 0; i < n; i++) { h ^= d[i]; h *= 0x01000193; }
+  Serial.printf("@@C %lu %u %08lx\n", (unsigned long)seq, (unsigned)n, (unsigned long)h);
+  Serial.write(d, n);
+}
+static uint32_t upChunks() { return (micSamples() * 2 + UP_CHUNK - 1) / UP_CHUNK; }
+
+// The bridge checks every chunk and asks again ("@@RESEND ...") for any that were damaged.
 static void uploadSerialInline() {
-  size_t bytes = micSamples() * 2;
-  const uint8_t *d = (const uint8_t *)micData();
-  Serial.printf("@@VOICE %u\n", (unsigned)bytes);
-  for (size_t o = 0; o < bytes; o += 4096) Serial.write(d + o, min((size_t)4096, bytes - o));
+  Serial.printf("@@VOICE %u\n", (unsigned)(micSamples() * 2));
+  for (uint32_t i = 0; i < upChunks(); i++) sendChunk(i);
+  Serial.printf("@@END %lu\n", (unsigned long)upChunks());
+}
+static void resendChunks(const String &list) {
+  int i = 0;
+  while (i < (int)list.length()) {
+    while (i < (int)list.length() && list[i] == ' ') i++;
+    int j = i;
+    while (j < (int)list.length() && list[j] != ' ') j++;
+    if (j > i) sendChunk(list.substring(i, j).toInt());
+    i = j;
+  }
+  Serial.printf("@@END %lu\n", (unsigned long)upChunks());
 }
 
 static void voiceUploadTask(void *);
@@ -906,6 +947,7 @@ static void voiceCtlTask(void *arg) {
     else Serial.printf("@@%s %lu\n", job.kind, (unsigned long)job.id);
   } else if (WiFi.status() == WL_CONNECTED &&
              bridgeUrl(isTarget ? "/voice/target" : !strcmp(job.kind, "SEND") ? "/voice/send" : "/voice/cancel", isTarget ? 0 : job.id, url, isTarget ? job.arg : nullptr)) {
+    if (!strcmp(job.kind, "SEND") && job.arg[0]) url += String("&mode=") + job.arg;
     HTTPClient http;
     http.setTimeout(15000);
     if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
@@ -918,6 +960,7 @@ static void voiceCtlTask(void *arg) {
 static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
   if (useSerial()) {
     if (!strcmp(kind, "TARGET")) Serial.printf("@@TARGET %s\n", arg);
+    else if (arg && *arg) Serial.printf("@@%s %lu %s\n", kind, (unsigned long)id, arg);
     else Serial.printf("@@%s %lu\n", kind, (unsigned long)id);
     return;
   }
@@ -930,7 +973,8 @@ static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
 
 // ---- chat picker: choose which T3 chat voice messages go to
 static const int PICK_X = 83, PICK_W = 300, PICK_H = 34, PICK_Y0 = 62, PICK_PITCH = 40, PICK_ROWS = 7;
-static int pickCount() { int n; portENTER_CRITICAL(&dataMux); n = data.nThr + 1; portEXIT_CRITICAL(&dataMux); return n; }  // + "latest"
+static const int PICK_FIXED = 2;  // "latest", "new chat"
+static int pickCount() { int n; portENTER_CRITICAL(&dataMux); n = data.nThr + PICK_FIXED; portEXIT_CRITICAL(&dataMux); return n; }
 static int maxPickScroll() { int m = pickCount() - PICK_ROWS; return m > 0 ? m : 0; }
 
 static void drawThreads() {
@@ -939,20 +983,21 @@ static void drawThreads() {
   d = data;
   portEXIT_CRITICAL(&dataMux);
   pt("SEND TO", CX, 34, 2, P_WHITE);
-  int total = d.nThr + 1;
+  int total = d.nThr + PICK_FIXED;
   for (int r = 0; r < PICK_ROWS; r++) {
     int idx = thrScroll + r;
     if (idx >= total) break;
     int y = PICK_Y0 + r * PICK_PITCH;
-    bool isLatest = idx == 0;
-    bool selected = isLatest ? !strcmp(d.target, "latest") : !strcmp(d.target, d.thr[idx - 1].id);
+    const Data::Thr *th = idx >= PICK_FIXED ? &d.thr[idx - PICK_FIXED] : nullptr;
+    bool selected = idx == 0 ? !strcmp(d.target, "latest") : idx == 1 ? !strcmp(d.target, "new") : !strcmp(d.target, th->id);
     cv->fillRect(PICK_X, y, PICK_W, PICK_H, P_TRACK);
-    cv->fillRect(PICK_X, y, 4, PICK_H, selected ? P_GREEN : P_DIM);
+    cv->fillRect(PICK_X, y, 4, PICK_H, selected ? P_GREEN : idx == 1 ? P_BLUE : P_DIM);
     char t[80];
-    if (isLatest) snprintf(t, sizeof t, "Latest chat (auto)");
-    else fitLine(d.thr[idx - 1].title[0] ? d.thr[idx - 1].title : "(untitled)", PICK_W - 40, t, sizeof t);
+    if (idx == 0) snprintf(t, sizeof t, "Latest chat (auto)");
+    else if (idx == 1) snprintf(t, sizeof t, "+ 新しいチャット (No project)");
+    else fitLine(th->title[0] ? th->title : "(untitled)", PICK_W - 74, t, sizeof t);
     jt(t, PICK_X + 14, y + 10, selected ? P_WHITE : P_DIM);
-    if (!isLatest && d.thr[idx - 1].run) cv->fillRect(PICK_X + PICK_W - 14, y + 13, 8, 8, P_ORANGE);  // running now
+    if (th && th->run) jt("作業中", PICK_X + PICK_W - 52, y + 10, P_ORANGE);  // working right now
   }
   if (total > PICK_ROWS) {  // scroll bar
     int th = PICK_ROWS * PICK_PITCH - 6;
@@ -972,7 +1017,8 @@ static void pickTap(int x, int y) {
   char id[68];
   portENTER_CRITICAL(&dataMux);
   if (idx <= 0) strlcpy(id, "latest", sizeof id);
-  else if (idx - 1 < data.nThr) strlcpy(id, data.thr[idx - 1].id, sizeof id);
+  else if (idx == 1) strlcpy(id, "new", sizeof id);
+  else if (idx - PICK_FIXED < data.nThr) strlcpy(id, data.thr[idx - PICK_FIXED].id, sizeof id);
   else id[0] = 0;
   if (id[0]) strlcpy(data.target, id, sizeof data.target);  // show the choice at once
   portEXIT_CRITICAL(&dataMux);
@@ -1068,6 +1114,7 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
+      else if (line.startsWith("@@RESEND ")) resendChunks(line.substring(9));
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
         micStart();
@@ -1151,9 +1198,12 @@ void loop() {
           if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
           else {
             float dx = tx[0] - CX, dy = ty[0] - CY;
-            bool inBand = ty[0] >= BTN_Y && ty[0] <= BTN_Y + BTN_H && dx * dx + dy * dy < 200.0f * 200.0f;
-            if (inBand && tx[0] >= BTN_CANCEL_X && tx[0] <= BTN_CANCEL_X + BTN_W) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
-            else if (inBand && tx[0] >= BTN_SEND_X && tx[0] <= BTN_SEND_X + BTN_W) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; dirty = true; }
+            bool inBand = ty[0] >= BTN_Y - 4 && ty[0] <= BTN_Y + BTN_H + 4 && dx * dx + dy * dy < 215.0f * 215.0f;
+            int hit = -1;  // 0 cancel, 1 send/queue, 2 steer
+            if (inBand && vRun) { for (int b = 0; b < 3; b++) if (tx[0] >= BTN3_X[b] && tx[0] <= BTN3_X[b] + BTN3_W) hit = b; }
+            else if (inBand) { if (tx[0] >= BTN_CANCEL_X && tx[0] <= BTN_CANCEL_X + BTN_W) hit = 0; else if (tx[0] >= BTN_SEND_X && tx[0] <= BTN_SEND_X + BTN_W) hit = 1; }
+            if (hit == 0) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+            else if (hit > 0) { voiceCtl("SEND", vId, !vRun ? "" : hit == 2 ? "steer" : "queue"); vs = V_SENDING; vsMs = now; dirty = true; }
           }
         }
       }
@@ -1227,7 +1277,7 @@ void loop() {
     }
     else if (vs == V_TEXT) {
       if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
-      else { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }  // approve
+      else { voiceCtl("SEND", vId, vRun ? "queue" : ""); vs = V_SENDING; vsMs = now; }  // approve (a busy chat gets it queued)
     }
     else {
       bool wasAwake = (power == AWAKE);
@@ -1327,9 +1377,9 @@ void loop() {
     portENTER_CRITICAL(&dataMux);
     dvid = data.vid;
     strlcpy(dst, data.vst, sizeof dst);
-    if (vs == V_TEXT && dvid == vId && strcmp(vTo, data.vto)) { strlcpy(vTo, data.vto, sizeof vTo); dirty = true; }
+    if (vs == V_TEXT && dvid == vId && (strcmp(vTo, data.vto) || vRun != data.vrun)) { strlcpy(vTo, data.vto, sizeof vTo); vRun = data.vrun; dirty = true; }
     if (dvid > vBaseId && (vs == V_UP || vs == V_TEXT || vs == V_SENDING)) {
-      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vId = dvid; vs = V_TEXT; vsMs = now; needWrap = true; }
+      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vRun = data.vrun; vId = dvid; vs = V_TEXT; vsMs = now; needWrap = true; }
       else if (!strcmp(dst, "sending") && vs != V_SENDING) { vs = V_SENDING; vsMs = now; }
       else if (!strcmp(dst, "sent")) { vs = V_DONE; vsMs = now; }
       else if (!strcmp(dst, "cancelled")) { vs = V_NONE; }
@@ -1341,7 +1391,7 @@ void loop() {
     if (vUpFailed && vs == V_UP) { vUpFailed = false; strlcpy(vErr, vUpErr, sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_UP && now - vsMs > 60000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_SENDING && now - vsMs > 15000) { strlcpy(vErr, "send timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
-    if (vs == V_TEXT && cfg.voiceAuto && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }
+    if (vs == V_TEXT && cfg.voiceAuto && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId, vRun ? "queue" : ""); vs = V_SENDING; vsMs = now; }
     if (vs == V_DONE && now - vsMs > 2500) { vs = V_NONE; goHome(); }
     if (vs == V_ERR && now - vsMs > 3500) { vs = V_NONE; goHome(); }
     if (screen == VOICE && (vs != V_TEXT || cfg.voiceAuto)) dirty = true;  // animated states redraw continuously
