@@ -632,7 +632,23 @@ static int utf8Len(uint8_t c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 
 
 // Advance of one UTF-8 glyph in the current font: the bounds of "gg" minus those of "g" (a glyph's
 // own bounds are narrower than the step to the next one, which made lines overflow their boxes).
+static int glyphMeasure(const char *p, int cl);
 static int glyphW(const char *p, int cl) {
+  // u8g2 looks glyphs up with a linear scan, so measuring is slow: remember advances by code point
+  static uint32_t key[512];
+  static uint8_t adv[512];
+  uint32_t cp = (uint8_t)p[0];
+  if (cl == 2) cp = ((cp & 0x1F) << 6) | (p[1] & 0x3F);
+  else if (cl == 3) cp = ((cp & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+  else if (cl == 4) cp = ((cp & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+  uint32_t i = (cp * 2654435761u) >> 23;
+  if (key[i] == cp + 1) return adv[i];
+  int a = glyphMeasure(p, cl);
+  key[i] = cp + 1;
+  adv[i] = a;
+  return a;
+}
+static int glyphMeasure(const char *p, int cl) {
   static int spaceW = -1;
   char b[10];
   int16_t x1, y1;
