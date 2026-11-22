@@ -846,7 +846,8 @@ static void wifiTask(void *) {
 static volatile bool vUpFailed = false;
 static char vUpErr[48];
 
-static bool useSerial() { return dataSrc == 1 && linkFresh(); }
+// USB is the transport while the bridge has been talking over it recently.
+static bool useSerial() { return dataSrc == 1 && lastDataMs && millis() - lastDataMs < 60000; }
 static bool bridgeUrl(const char *path, uint32_t id, String &out, const char *sarg = nullptr) {
   xSemaphoreTake(cfgMtx, portMAX_DELAY);
   String u = cfg.url;
@@ -859,29 +860,27 @@ static bool bridgeUrl(const char *path, uint32_t id, String &out, const char *sa
   return true;
 }
 
+// Serial uploads run inline on the main loop: written from another task, HWCDC lost ~1% of the bytes
+// (a 10 s dump from the loop arrives intact). Wi-Fi uploads use HTTP from a task.
+static volatile bool serialUploadPending = false;
+static void uploadSerialInline() {
+  size_t bytes = micSamples() * 2;
+  const uint8_t *d = (const uint8_t *)micData();
+  Serial.printf("@@VOICE %u\n", (unsigned)bytes);
+  for (size_t o = 0; o < bytes; o += 4096) Serial.write(d + o, min((size_t)4096, bytes - o));
+}
+
+static void voiceUploadTask(void *);
+static void startVoiceUpload() {
+  if (useSerial()) serialUploadPending = true;  // done by the loop after this frame is drawn
+  else xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
+}
+
 static void voiceUploadTask(void *) {
   size_t bytes = micSamples() * 2;
   const uint8_t *d = (const uint8_t *)micData();
   String url;
-  if (useSerial()) {
-    Serial.printf("@@VOICE %u\n", (unsigned)bytes);
-    // HWCDC::write may accept fewer bytes than asked (or none) when the host is slow. A dropped byte
-    // would leave the bridge waiting for a frame that never completes, so retry until all is sent.
-    size_t o = 0;
-    int stalls = 0;
-    while (o < bytes) {
-      size_t n = min((size_t)2048, bytes - o);
-      size_t w = Serial.write(d + o, n);
-      if (w == 0) {
-        if (++stalls > 1500) { snprintf(vUpErr, sizeof vUpErr, "upload stalled"); vUpFailed = true; break; }
-        vTaskDelay(2);
-        continue;
-      }
-      stalls = 0;
-      o += w;
-      if (w < n) vTaskDelay(1);
-    }
-  } else if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
+  if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
     HTTPClient http;
     http.setTimeout(25000);
     if (http.begin(url)) {
@@ -914,7 +913,14 @@ static void voiceCtlTask(void *arg) {
   }
   vTaskDelete(nullptr);
 }
+// Always called from the main loop: over USB the line is written right here (writes from other tasks
+// lost bytes); over Wi-Fi a small task does the HTTP request.
 static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
+  if (useSerial()) {
+    if (!strcmp(kind, "TARGET")) Serial.printf("@@TARGET %s\n", arg);
+    else Serial.printf("@@%s %lu\n", kind, (unsigned long)id);
+    return;
+  }
   CtlJob *j = new CtlJob;
   strlcpy(j->kind, kind, sizeof j->kind);
   j->id = id;
@@ -1062,7 +1068,17 @@ void loop() {
     char c = Serial.read();
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
-      else if (line.startsWith("@@VUP ")) {  // dev: "@@VUP <bytes>" + raw PCM -> run the voice flow as if recorded
+      else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
+        int sec = constrain(line.substring(7).toInt(), 1, 55);
+        micStart();
+        delay(sec * 1000);
+        micStop();
+        portENTER_CRITICAL(&dataMux);
+        vBaseId = data.vid;
+        portEXIT_CRITICAL(&dataMux);
+        wake(); vs = V_UP; vsMs = millis(); screen = VOICE; vUpFailed = false;
+        startVoiceUpload();
+      } else if (line.startsWith("@@VUP ")) {  // dev: "@@VUP <bytes>" + raw PCM -> run the voice flow as if recorded
         size_t n = line.substring(6).toInt();
         uint8_t *tmp = (uint8_t *)ps_malloc(n);
         size_t got = 0;
@@ -1074,7 +1090,7 @@ void loop() {
           vBaseId = data.vid;
           portEXIT_CRITICAL(&dataMux);
           wake(); vs = V_UP; vsMs = now; screen = VOICE; vUpFailed = false;
-          xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
+          startVoiceUpload();
         }
         free(tmp);
       } else if (line.startsWith("@@REG ")) {  // dev: write an ES7210 register, "@@REG 13 00"
@@ -1206,7 +1222,7 @@ void loop() {
         vBaseId = data.vid;
         portEXIT_CRITICAL(&dataMux);
         vs = V_UP; vsMs = now; screen = VOICE; vUpFailed = false;
-        xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
+        startVoiceUpload();
       }
     }
     else if (vs == V_TEXT) {
@@ -1361,6 +1377,10 @@ void loop() {
     dirty = false;
     lastDrawMs = now ? now : 1;
     drawStatic();
+  }
+  if (serialUploadPending) {  // the "LISTENING..." frame is already on screen
+    serialUploadPending = false;
+    uploadSerialInline();
   }
   stepAnimation(now, act);
   delay(5);
