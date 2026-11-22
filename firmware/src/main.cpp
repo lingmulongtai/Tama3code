@@ -178,6 +178,7 @@ static const uint32_t CHARGE_ANIM_MS = 1800;
 static const uint16_t P_WHITE = RGB565(214, 220, 235), P_DIM = RGB565(112, 120, 140), P_TRACK = RGB565(26, 30, 42);
 static const uint16_t P_GREEN = RGB565(72, 168, 112), P_YELLOW = RGB565(212, 172, 78), P_RED = RGB565(206, 92, 88);
 static const uint16_t P_BLUE = RGB565(88, 150, 214);
+static const uint16_t P_ORANGE = RGB565(217, 119, 87);  // voice input (Claude orange); blue stays for charging
 
 // The UI shows what is LEFT (100% -> 0%). Colour by remaining share.
 static uint16_t leftColor(float left) { return left > 40 ? P_GREEN : left > 15 ? P_YELLOW : P_RED; }
@@ -291,7 +292,7 @@ static void drawHome(const Data &d) {
   sel %= d.n;
   const Item &a = d.items[sel];
   bool na = a.used < 0;
-  drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_BLUE : 0);
+  drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_ORANGE : 0);
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
