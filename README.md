@@ -26,7 +26,13 @@ node bridge/bridge.mjs --serial /dev/cu.usbmodemXXXX   # dev: feed over USB
 Bridge pairing: create a pairing token in T3 Code, exchange it at `/oauth/token`
 (scope `orchestration:read`) and save the result to `bridge/.token.json` (gitignored).
 
+## Wi-Fi
+Press PWR twice -> Settings -> Wi-Fi setup. The device opens a temporary Wi-Fi network
+(name and password are shown on screen); join it from a phone, open 192.168.4.1 and fill in
+your Wi-Fi and the bridge URL (the bridge prints `device URL: ...` on start). Settings also has
+sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
+
 ## Controls
-- Touch: wake / cycle which limit is shown. BOOT short press: switch page.
-  BOOT hold: push-to-talk (not wired up yet). PWR short press: screen on/off.
-- Screen dims after 30 s and turns off after 60 s without interaction.
+- Touch: wake; ring = next limit, pet = jump, elsewhere = pet looks there. BOOT short press: next screen.
+  BOOT hold: push-to-talk (not wired up yet). PWR once: screen off / on. PWR twice: settings.
+- Sleep time is configurable in Settings (dims 10 s before the screen turns off).

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 
 const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
 const PORT = Number(process.env.PORT || 8787);
@@ -98,7 +99,12 @@ http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname !== '/state' || u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state));
-}).listen(PORT, '0.0.0.0', () => console.log(`bridge on :${PORT} (key in .bridge-key)`));
+}).listen(PORT, '0.0.0.0', () => {
+  console.log(`bridge on :${PORT} (key in .bridge-key)`);
+  // Paste one of these into the device's Wi-Fi setup form (PWR x2 -> Wi-Fi setup).
+  for (const addrs of Object.values(os.networkInterfaces()))
+    for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) console.log(`device URL: http://${a.address}:${PORT}/state?key=${key}`);
+});
 
 // Drop fields the firmware ignores so a line stays small.
 const slim = (s) => ({ ok: s.ok, activity: s.activity, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });

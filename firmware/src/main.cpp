@@ -11,12 +11,13 @@
 #include "XPowersLib.h"
 #include "pin_config.h"
 
-#if __has_include("secrets.h")
 #include <HTTPClient.h>
+#include <Preferences.h>
+#include <WebServer.h>
 #include <WiFi.h>
 
-#include "secrets.h"
-#define HAVE_WIFI 1
+#if __has_include("secrets.h")
+#include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
 #endif
 
 // ---------------------------------------------------------------- display
@@ -38,7 +39,6 @@ static volatile uint32_t lastDataMs = 0;
 static volatile uint8_t dataSrc = 0;  // 1 = USB serial, 2 = Wi-Fi
 static bool batPresent = false, batCharging = false, vbusIn = false;
 static int batPct = 0;
-static uint32_t statusKey = 0;  // changes when something shown in the status line changes
 
 static bool linkFresh() { return lastDataMs && millis() - lastDataMs < 15000; }
 
@@ -118,6 +118,59 @@ static void applyJson(const char *json, uint8_t src) {
   portEXIT_CRITICAL(&dataMux);
 }
 
+// ---------------------------------------------------------------- settings (NVS)
+struct Settings {
+  String ssid, pass, url;
+  uint8_t bright = 1;  // index into BRIGHTS
+  uint8_t sleep = 2;   // index into SLEEP_S (screen-off time)
+};
+static Settings cfg;
+static SemaphoreHandle_t cfgMtx;
+static Preferences prefs;
+static const uint8_t BRIGHTS[] = {60, 130, 220};
+static const char *BRIGHT_NAMES[] = {"low", "mid", "high"};
+static const uint16_t SLEEP_S[] = {15, 30, 60, 120, 300, 0};  // 0 = never
+static const char *SLEEP_NAMES[] = {"15s", "30s", "1m", "2m", "5m", "never"};
+static volatile bool wifiReconf = true;
+
+static void loadCfg() {
+  prefs.begin("tamacode", true);
+  cfg.ssid = prefs.getString("ssid", "");
+  cfg.pass = prefs.getString("pass", "");
+  cfg.url = prefs.getString("url", "");
+  cfg.bright = prefs.getUChar("bri", 1);
+  cfg.sleep = prefs.getUChar("slp", 2);
+  prefs.end();
+#ifdef WIFI_SSID
+  if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
+#endif
+  if (cfg.bright >= 3) cfg.bright = 1;
+  if (cfg.sleep >= 6) cfg.sleep = 2;
+}
+static void saveCfg() {
+  prefs.begin("tamacode", false);
+  prefs.putString("ssid", cfg.ssid);
+  prefs.putString("pass", cfg.pass);
+  prefs.putString("url", cfg.url);
+  prefs.putUChar("bri", cfg.bright);
+  prefs.putUChar("slp", cfg.sleep);
+  prefs.end();
+}
+
+// ---------------------------------------------------------------- screens
+enum Screen { HOME, BARS, SETTINGS, SETUP };
+static Screen screen = HOME;
+static int usagePage = 0;  // which page of usage bars
+static int sel = 0;        // item shown on the home page
+static bool pttHeld = false;
+static bool dirty = true;  // static layer needs redrawing
+static void composePet();
+
+// Animated values (home gauge): displayed % moves toward the target, charge sweep on plug-in.
+static float dispLeft = 0;
+static uint32_t chargeAnimMs = 0;  // start of the "plugged in" effect, 0 = none
+static const uint32_t CHARGE_ANIM_MS = 1800;
+
 // ---------------------------------------------------------------- static layer
 // Pixel-art look: the built-in 5x7 font scaled by whole numbers, blocky gauges on a 10 px grid.
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
@@ -174,19 +227,22 @@ static void fullName(const Item &it, char *out, size_t n) {
   else snprintf(out, n, "%s", it.name);
 }
 
-static int page = 0;  // 0 = pet + dial, 1.. = usage bar pages
-static int sel = 0;   // item shown on the home page
-static bool pttHeld = false;
-static void composePet();
-
-// Chunky segmented bar: `segs` blocks, the first round(frac*segs) are lit.
-static void segBar(int x, int y, int segs, int sw, int gap, int h, float used, uint16_t color) {
-  int lit = used < 0 ? 0 : (int)(used * segs / 100.0f + 0.5f);
-  if (used > 0 && lit == 0) lit = 1;
+// Chunky segmented bar: `segs` blocks, the first round(left*segs/100) are lit.
+static void segBar(int x, int y, int segs, int sw, int gap, int h, float left, uint16_t color) {
+  int lit = left < 0 ? 0 : (int)(left * segs / 100.0f + 0.5f);
+  if (left > 0 && lit == 0) lit = 1;
   for (int i = 0; i < segs; i++) cv->fillRect(x + i * (sw + gap), y, sw, h, i < lit ? color : P_TRACK);
 }
 
-// Pixel battery (4 blocks) + link square, centred on the row starting at `y`.
+// 6x8 pixel lightning bolt, scaled.
+static void drawBolt(int x, int y, int k, uint16_t c) {
+  static const char *rows[8] = {"....##", "...##.", "..##..", ".#####", "...##.", "..##..", ".##...", ".#...."};
+  for (int r = 0; r < 8; r++)
+    for (int q = 0; q < 6; q++)
+      if (rows[r][q] == '#') cv->fillRect(x + q * k, y + r * k, k, k, c);
+}
+
+// Pixel battery (4 blocks) + link square, row starting at `y`.
 static void drawStatus(int y) {
   int bx = CX - 100;
   if (batPresent) {
@@ -196,9 +252,15 @@ static void drawStatus(int y) {
     cv->fillRect(bx + 30, y + 4, 3, 6, P_DIM);
     int blocks = (batPct + 12) / 25;  // 0..4
     for (int i = 0; i < blocks && i < 4; i++) cv->fillRect(bx + 4 + i * 6, y + 4, 5, 6, bc);
+    // while charging, the next block pulses and a bolt follows the percentage
+    if (batCharging && blocks < 4 && (millis() / 500) % 2) cv->fillRect(bx + 4 + blocks * 6, y + 4, 5, 6, P_BLUE);
+    bool full = vbusIn && !batCharging && batPct >= 95;
     char t[12];
-    snprintf(t, sizeof t, "%d%%", batPct);
-    pt(t, bx + 40, y, 2, batCharging ? P_BLUE : P_DIM, 0);
+    if (full) snprintf(t, sizeof t, "FULL");
+    else snprintf(t, sizeof t, "%d%%", batPct);
+    uint16_t tc = batCharging ? P_BLUE : full ? P_GREEN : P_DIM;
+    pt(t, bx + 40, y, 2, tc, 0);
+    if (batCharging) drawBolt(bx + 40 + (int)strlen(t) * 12 + 2, y - 1, 2, P_BLUE);
   } else {
     pt(vbusIn ? "USB PWR" : "NO BATT", bx, y, 2, P_DIM, 0);
   }
@@ -208,24 +270,34 @@ static void drawStatus(int y) {
 }
 
 static void drawHome(const Data &d) {
-  if (d.n == 0) {
+  uint32_t now = millis();
+  bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
+  if (d.n == 0 && !charging) {
     drawDial(0, false);
     pt(d.ok ? "no limits" : "waiting for bridge", CX, 40, 2, P_DIM);
+    drawStatus(412);
+    return;
+  }
+  if (charging) {  // plug-in effect: a blue sweep fills the ring, bolt + label
+    float t = (now - chargeAnimMs) / (float)CHARGE_ANIM_MS;
+    float f = t < 0.7f ? t / 0.7f : 1.0f;
+    drawDial(f, true, P_BLUE);
+    drawBolt(CX - 18, 30, 6, P_BLUE);
+    pt("CHARGING", CX, 392, 2, P_BLUE);
     drawStatus(412);
     return;
   }
   sel %= d.n;
   const Item &a = d.items[sel];
   bool na = a.used < 0;
-  float left = leftOf(a);
-  drawDial(na ? 0 : left / 100.0f, !na, pttHeld ? P_BLUE : 0);
+  drawDial(na ? 0 : dispLeft / 100.0f, !na, pttHeld ? P_BLUE : 0);
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
   if (na) snprintf(pc, sizeof pc, "--");
-  else snprintf(pc, sizeof pc, "%d%%", (int)(left + 0.5f));
+  else snprintf(pc, sizeof pc, "%d%%", (int)(dispLeft + 0.5f));
   pt(nm, CX, 32, 2, P_DIM);
-  pt(pc, CX, 50, 4, na ? P_DIM : leftColor(left));
+  pt(pc, CX, 50, 4, na ? P_DIM : leftColor(dispLeft));
   if (na) snprintf(bot, sizeof bot, "unavailable");
   else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "resets in %s", rem); }
   pt(bot, CX, 392, 2, P_DIM);
@@ -239,7 +311,7 @@ static void drawHome(const Data &d) {
 static const int ROWS_PER_PAGE = 6;
 static int pageCount(int n) { return n <= 0 ? 1 : (n + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE; }
 
-static void drawBars(const Data &d, int usagePage) {
+static void drawBars(const Data &d) {
   const int BX = 93, SEGS = 20, SW = 12, GAP = 2, BH = 14, BW = SEGS * (SW + GAP) - GAP;
   drawStatus(34);
   if (d.n == 0) { pt("no data", CX, CY - 7, 2, P_DIM); return; }
@@ -264,6 +336,123 @@ static void drawBars(const Data &d, int usagePage) {
   if (pages > 1) for (int i = 0; i < pages; i++) cv->fillRect(x0 + i * gap - 3, 436, 6, 6, i == usagePage ? P_WHITE : P_TRACK);
 }
 
+// Settings rows (touch targets share these rectangles).
+static const int SET_X = 83, SET_W = 300, SET_H = 46, SET_Y0 = 74, SET_PITCH = 54, SET_ROWS = 5;
+static String wifiStatusLine() {
+  if (cfg.ssid.isEmpty()) return "not configured";
+  if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
+  return "connecting...";
+}
+static void drawSettings() {
+  pt("SETTINGS", CX, 36, 2, P_WHITE);
+  char rows[SET_ROWS][32];
+  snprintf(rows[0], 32, "Wi-Fi setup");
+  snprintf(rows[1], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
+  snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
+  snprintf(rows[3], 32, "Forget Wi-Fi");
+  snprintf(rows[4], 32, "Back");
+  for (int i = 0; i < SET_ROWS; i++) {
+    int y = SET_Y0 + i * SET_PITCH;
+    cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
+    cv->fillRect(SET_X, y, 4, SET_H, i == 4 ? P_DIM : P_BLUE);
+    pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
+  }
+  String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
+  if (ssid.length() > 14) ssid = ssid.substring(0, 14);
+  pt(("Wi-Fi " + ssid).c_str(), CX, 352, 2, P_DIM);
+  pt(wifiStatusLine().c_str(), CX, 372, 2, P_DIM);
+}
+
+// ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
+static WebServer server(80);
+static bool portalOn = false;
+static uint32_t portalSavedMs = 0;
+static char apName[24], apPass[12];
+static String scanOptions;
+
+static String htmlEscape(String s) {
+  s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;"); s.replace("\"", "&quot;");
+  return s;
+}
+static void portalRoot() {
+  String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>tamacode</title>"
+               "<style>body{font:16px system-ui;background:#10131c;color:#dde;margin:0;padding:20px;max-width:420px}"
+               "input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;font-size:16px;border-radius:8px;border:1px solid #345;background:#1b2030;color:#eef}"
+               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}small{color:#889}</style>"
+               "<h1>tamacode Wi-Fi setup</h1><form method=post action=/save>"
+               "<label>Wi-Fi name (SSID)</label><input name=ssid list=nets value='");
+  h += htmlEscape(cfg.ssid);
+  h += F("' required><datalist id=nets>");
+  h += scanOptions;
+  h += F("</datalist><label>Password</label><input name=pass type=password value=''><small>Leave empty to keep the saved password.</small>"
+         "<label style='display:block;margin-top:14px'>Bridge URL</label><input name=url value='");
+  h += htmlEscape(cfg.url);
+  h += F("' placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts.</small>"
+         "<button>Save</button></form>");
+  server.send(200, "text/html", h);
+}
+static void portalSave() {
+  String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url");
+  ssid.trim(); url.trim();
+  if (ssid.isEmpty()) { server.send(400, "text/plain", "SSID required"); return; }
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  bool changed = ssid != cfg.ssid;
+  cfg.ssid = ssid;
+  if (pass.length() || changed) cfg.pass = pass;
+  cfg.url = url;
+  xSemaphoreGive(cfgMtx);
+  saveCfg();
+  server.send(200, "text/html", F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                                  "<body style='font:18px system-ui;background:#10131c;color:#dde;padding:24px'>"
+                                  "<h2>Saved.</h2>tamacode is connecting. You can close this page."));
+  portalSavedMs = millis();
+}
+
+static void startPortal() {
+  if (portalOn) return;
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(apName, sizeof apName, "tamacode-%02X%02X", mac[4], mac[5]);
+  snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(apName, apPass);
+  int n = WiFi.scanNetworks();
+  scanOptions = "";
+  for (int i = 0; i < n && i < 20; i++) scanOptions += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
+  WiFi.scanDelete();
+  server.on("/", HTTP_GET, portalRoot);
+  server.on("/save", HTTP_POST, portalSave);
+  server.onNotFound(portalRoot);
+  server.begin();
+  portalOn = true;
+  portalSavedMs = 0;
+}
+static void stopPortal() {
+  if (!portalOn) return;
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  portalOn = false;
+  wifiReconf = true;
+}
+
+static void drawSetup() {
+  pt("WI-FI SETUP", CX, 50, 2, P_WHITE);
+  if (portalSavedMs) {
+    pt("Saved!", CX, CY - 20, 3, P_GREEN);
+    pt("connecting...", CX, CY + 20, 2, P_DIM);
+    return;
+  }
+  pt("1. Join this Wi-Fi", CX, 100, 2, P_DIM);
+  pt(apName, CX, 128, 2, P_WHITE);
+  pt("password", CX, 164, 2, P_DIM);
+  pt(apPass, CX, 192, 3, P_BLUE);
+  pt("2. Open in browser", CX, 250, 2, P_DIM);
+  pt("192.168.4.1", CX, 278, 3, P_WHITE);
+  pt("3. Fill the form", CX, 330, 2, P_DIM);
+  pt("tap screen to cancel", CX, 392, 2, P_DIM);
+}
+
 static void drawStatic() {
   Data d;
   portENTER_CRITICAL(&dataMux);
@@ -271,11 +460,15 @@ static void drawStatic() {
   portEXIT_CRITICAL(&dataMux);
 
   cv->fillScreen(C_BLACK);
-  if (page == 0) drawHome(d);
-  else drawBars(d, page - 1);
+  switch (screen) {
+    case HOME: drawHome(d); break;
+    case BARS: drawBars(d); break;
+    case SETTINGS: drawSettings(); break;
+    case SETUP: drawSetup(); break;
+  }
 
   // Flush the layer and the current pet frame together so the pet never blinks out.
-  bool withPet = pet.ok && page == 0;
+  bool withPet = pet.ok && screen == HOME;
   if (withPet) {
     composePet();
     for (int y = 0; y < PET_RH; y++) {
@@ -299,7 +492,7 @@ static PetState baseState(const char *act) {
 static PetState curState = IDLE;
 static int curFrame = 0;
 static bool oneShot = false;
-static uint32_t nextFrameMs = 0, nextIdleEventMs = 0;
+static uint32_t nextFrameMs = 0, nextWaveMs = 0;
 
 // Touch-to-look: the 16 "look around" frames (rows 9-10) run clockwise from straight up, 22.5 deg apart.
 static int lookIdx = -1;
@@ -329,12 +522,24 @@ static void composePet() {
 }
 
 static void drawPetFrame() {
-  if (!pet.ok || page != 0) return;
+  if (!pet.ok || screen != HOME) return;
   composePet();
   gfx->draw16bitRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
 }
 
+// Idle should look alive, not twitchy: a slow two-frame breath and an occasional blink.
+static void stepIdle(uint32_t now) {
+  static uint32_t breatheAt = 0, blinkAt = 0, blinkEnd = 0;
+  static int breath = 0, shown = -1;
+  if (blinkAt == 0) blinkAt = now + 3000 + random(3000);
+  if (now >= breatheAt) { breatheAt = now + 1100; breath ^= 1; }
+  if (now >= blinkAt) { blinkEnd = now + 160; blinkAt = now + 3500 + random(5000); }
+  int f = now < blinkEnd ? 2 : breath;
+  if (f != shown || curState != IDLE) { shown = f; curState = IDLE; curFrame = f; drawPetFrame(); }
+}
+
 static void stepAnimation(uint32_t now, const char *act) {
+  if (screen != HOME) return;
   if (lookIdx >= 0) {
     if (now < lookUntilMs) {
       if (lookIdx != lastLookDrawn && pet.ok) {
@@ -348,26 +553,27 @@ static void stepAnimation(uint32_t now, const char *act) {
     }
     lookIdx = -1; lastLookDrawn = -1; curState = baseState(act); curFrame = 0; nextFrameMs = 0;
   }
-  if (now < nextFrameMs) return;
-  nextFrameMs = now + 120;
-  drawPetFrame();
   if (!pet.ok) return;
+  if (!oneShot && baseState(act) == IDLE) {
+    if (nextWaveMs == 0) nextWaveMs = now + 20000 + random(20000);
+    if (now > nextWaveMs) { nextWaveMs = now + 20000 + random(20000); playOnce(WAVE); }
+    else { stepIdle(now); return; }
+  }
+  if (now < nextFrameMs) return;
+  nextFrameMs = now + 150;
+  drawPetFrame();
   curFrame++;
   if (curFrame >= pet.frames[curState]) {
     curFrame = 0;
     if (oneShot) { oneShot = false; curState = baseState(act); }
   }
   if (!oneShot && curState != baseState(act)) { curState = baseState(act); curFrame = 0; }
-  if (!oneShot && curState == IDLE && now > nextIdleEventMs) {
-    nextIdleEventMs = now + 6000 + random(6000);
-    playOnce(WAVE);
-  }
 }
 
 // ---------------------------------------------------------------- input
 static TouchDrvCST92xx touch;
 
-// PWR button goes through the AXP2101 PMIC: poll its IRQ status for a short press.
+// PWR button goes through the AXP2101 PMIC: poll its IRQ status.
 static XPowersPMU pmu;
 static bool pmuOk = false;
 
@@ -380,10 +586,7 @@ static PwrEvents pwrPoll() {
   bool lng = pmu.isPekeyLongPressIrq();
   e.shortPress = pmu.isPekeyShortPressIrq();
   e.any = pos || neg || lng || e.shortPress;
-  if (e.any) {
-    Serial.printf("pwr irq: pos=%d neg=%d short=%d long=%d\n", pos, neg, e.shortPress, lng);
-    pmu.clearIrqStatus();
-  }
+  if (e.any) pmu.clearIrqStatus();
   return e;
 }
 
@@ -391,40 +594,57 @@ static PwrEvents pwrPoll() {
 enum Power { AWAKE, DIMMED, SLEEP };
 static Power power = AWAKE;
 static uint32_t lastActiveMs = 0;
-static const uint32_t DIM_AFTER_MS = 30000, OFF_AFTER_MS = 60000;
-static const uint8_t BRIGHT = 130, BRIGHT_DIM = 20;
+static const uint8_t BRIGHT_DIM = 20;
+
+static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = never
+static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o / 2; }
+static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
 static void setPower(Power p) {
   if (p == power) return;
   if (power == SLEEP) gfx->displayOn();
   power = p;
-  if (p == AWAKE) gfx->setBrightness(BRIGHT);
+  if (p == AWAKE) applyBrightness();
   else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
   else gfx->displayOff();
 }
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
 // ---------------------------------------------------------------- wifi poller
-#ifdef HAVE_WIFI
 static void wifiTask(void *) {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t lastGet = 0;
   for (;;) {
-    if (WiFi.status() == WL_CONNECTED) {
-      HTTPClient http;
-      http.setTimeout(5000);
-      if (http.begin(BRIDGE_URL) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
-      http.end();
+    if (wifiReconf) {
+      wifiReconf = false;
+      xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      String ssid = cfg.ssid, pass = cfg.pass;
+      xSemaphoreGive(cfgMtx);
+      WiFi.disconnect();
+      if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+      lastGet = 0;
     }
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    if (WiFi.status() == WL_CONNECTED && (lastGet == 0 || millis() - lastGet > 10000)) {
+      lastGet = millis();
+      xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      String url = cfg.url;
+      xSemaphoreGive(cfgMtx);
+      if (url.length()) {
+        HTTPClient http;
+        http.setTimeout(5000);
+        if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
+        http.end();
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
-#endif
 
 // ---------------------------------------------------------------- main
 void setup() {
   Serial.setRxBufferSize(8192);  // JSON lines arrive while a frame is being drawn
   Serial.begin(115200);
+  cfgMtx = xSemaphoreCreateMutex();
+  loadCfg();
   pinMode(BOOT_PIN, INPUT_PULLUP);
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(400000);
@@ -437,14 +657,8 @@ void setup() {
     pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
 
-  Serial.print("i2c devices:");
-  for (uint8_t a = 8; a < 120; a++) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", a);
-  }
-  Serial.println();
   if (!gfx->begin()) Serial.println("gfx begin failed");
-  gfx->setBrightness(BRIGHT);
+  applyBrightness();
   cv = new Arduino_Canvas(W, H, gfx, 0, 0);
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
   bg = cv->getFramebuffer();
@@ -458,23 +672,41 @@ void setup() {
 
   pet.ok = petInit();
   Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
-  if (!pet.ok) {
-    cv->fillScreen(C_BLACK);
-    pt("pet.bin not flashed", CX, CY - 7, 2, P_YELLOW);
-    cv->flush();
-  }
   lastActiveMs = millis();
-  drawStatic();
-#ifdef HAVE_WIFI
+  WiFi.mode(WIFI_STA);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 1, nullptr, 0);
-#endif
+}
+
+static void goHome() { screen = HOME; dirty = true; }
+
+static void settingsTap(int x, int y) {
+  if (x < SET_X || x > SET_X + SET_W) return;
+  int row = (y - SET_Y0) / SET_PITCH;
+  if (row < 0 || row >= SET_ROWS || (y - SET_Y0) % SET_PITCH > SET_H) return;
+  switch (row) {
+    case 0: startPortal(); screen = SETUP; break;
+    case 1: cfg.sleep = (cfg.sleep + 1) % 6; saveCfg(); break;
+    case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
+    case 3:
+      xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
+      xSemaphoreGive(cfgMtx);
+      saveCfg();
+      wifiReconf = true;
+      break;
+    case 4: goHome(); return;
+  }
+  dirty = true;
 }
 
 void loop() {
-  static uint32_t lastVersion = ~0u, lastStaticMs = 0, lastTouchMs = 0, bootDownMs = 0;
+  static uint32_t lastVersion = ~0u, lastDrawMs = 0, lastTouchMs = 0, bootDownMs = 0;
   static bool touchDown = false, bootDown = false;
   static String line;
   uint32_t now = millis();
+
+  if (portalOn) server.handleClient();
+  if (portalSavedMs && now - portalSavedMs > 2500) { stopPortal(); screen = SETTINGS; dirty = true; portalSavedMs = 0; }
 
   // USB serial feed (dev mode): one JSON object per line.
   while (Serial.available()) {
@@ -485,7 +717,7 @@ void loop() {
     } else if (line.length() < 4096) line += c;
   }
 
-  // Touch: first contact wakes. Awake: ring = next limit, pet = jump, elsewhere = pet looks there.
+  // Touch. First contact wakes. Home: ring = next limit, pet = jump, elsewhere = pet looks there.
   static int16_t tx[1], ty[1];
   static int zone = 0;  // 0 look, 1 ring, 2 pet
   bool touching = false;
@@ -499,60 +731,83 @@ void loop() {
       bool wasAwake = (power == AWAKE);
       wake();
       zone = -1;
-      if (wasAwake && page == 0) {
-        float dx = tx[0] - CX, dy = ty[0] - CY;
-        if (dx * dx + dy * dy > 190.0f * 190.0f) { zone = 1; sel++; lastStaticMs = 0; }
-        else if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
-        else zone = 0;
+      if (wasAwake) {
+        if (screen == HOME) {
+          float dx = tx[0] - CX, dy = ty[0] - CY;
+          if (dx * dx + dy * dy > 190.0f * 190.0f) { zone = 1; sel++; dirty = true; }
+          else if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
+          else zone = 0;
+        } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
+        else if (screen == SETUP) { stopPortal(); screen = SETTINGS; dirty = true; }
       }
     }
     lastActiveMs = now;
-    if (zone == 0) lookAt(tx[0], ty[0]);
+    if (zone == 0 && screen == HOME) lookAt(tx[0], ty[0]);
   } else if (!touching) touchDown = false;
 
-  // BOOT button: short = switch page, hold = push-to-talk (voice capture is a TODO).
+  // BOOT button: short = next screen, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
   if (boot && !bootDown) { bootDown = true; bootDownMs = now; }
-  if (boot && bootDown && !pttHeld && now - bootDownMs > 600) { pttHeld = true; wake(); lastStaticMs = 0; Serial.println("ptt: start"); }
+  if (boot && bootDown && !pttHeld && now - bootDownMs > 600) { pttHeld = true; wake(); dirty = true; Serial.println("ptt: start"); }
   if (!boot && bootDown) {
     bootDown = false;
     if (pttHeld) { pttHeld = false; Serial.println("ptt: end"); }
     else {
       bool wasAwake = (power == AWAKE);
       wake();
-      if (wasAwake) { Data tmp; portENTER_CRITICAL(&dataMux); tmp.n = data.n; portEXIT_CRITICAL(&dataMux); page = (page + 1) % (1 + pageCount(tmp.n)); }
+      if (wasAwake) {
+        int n;
+        portENTER_CRITICAL(&dataMux);
+        n = data.n;
+        portEXIT_CRITICAL(&dataMux);
+        int pages = pageCount(n);
+        if (screen == HOME) { screen = BARS; usagePage = 0; }
+        else if (screen == BARS && usagePage + 1 < pages) usagePage++;
+        else { if (screen == SETUP) stopPortal(); screen = HOME; }
+      }
     }
-    lastStaticMs = 0;
+    dirty = true;
   }
 
-  // PWR button: press while asleep wakes at once; a short press while awake sleeps.
-  // (A ~6 s hold still powers off via the PMIC.)
-  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0;
+  // PWR button: asleep -> any press wakes. Awake -> single press sleeps (after a short wait),
+  // double press opens settings. In settings a press goes back.
+  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrPendingMs = 0;
   if (now - lastPwrPollMs > 40) {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
-      if (e.any) { wake(); pwrWokeMs = now; lastStaticMs = 0; }
+      if (e.any) { wake(); pwrWokeMs = now; dirty = true; pwrPendingMs = 0; }
     } else if (e.shortPress && now - pwrWokeMs > 1500) {
-      setPower(SLEEP);
+      wake();
+      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); pwrPendingMs = 0; }
+      else if (pwrPendingMs && now - pwrPendingMs < 700) { pwrPendingMs = 0; screen = SETTINGS; dirty = true; }
+      else pwrPendingMs = now;
     }
   }
+  if (pwrPendingMs && now - pwrPendingMs >= 700) { pwrPendingMs = 0; setPower(SLEEP); }
 
-  // Battery and link status (cheap I2C reads every 5 s; redraw only when something shown changed).
+  // Battery / USB power (cheap I2C reads). Plugging in USB or starting to charge plays a short effect.
   static uint32_t lastBatMs = 0;
-  if (pmuOk && (lastBatMs == 0 || now - lastBatMs > 5000)) {
+  if (pmuOk && (lastBatMs == 0 || now - lastBatMs > 1000)) {
     lastBatMs = now ? now : 1;
+    bool prevV = vbusIn, prevC = batCharging;
     batPresent = pmu.isBatteryConnect();
     batPct = batPresent ? pmu.getBatteryPercent() : 0;
     batCharging = pmu.isCharging();
     vbusIn = pmu.isVbusIn();
+    static bool first = true;
+    if (!first && ((vbusIn && !prevV) || (batCharging && !prevC))) { chargeAnimMs = now ? now : 1; wake(); playOnce(JUMP); }
+    first = false;
   }
   uint32_t key = (batPresent << 0) | (batCharging << 1) | (vbusIn << 2) | (linkFresh() << 3) | ((uint32_t)dataSrc << 4) | ((uint32_t)(batPct & 0x7F) << 8);
-  if (key != statusKey) { statusKey = key; lastStaticMs = 0; }
+  static uint32_t statusKey = 0;
+  if (key != statusKey) { statusKey = key; dirty = true; }
 
-  // Idle dimming / screen off.
-  if (power == AWAKE && (int32_t)(now - lastActiveMs) > (int32_t)DIM_AFTER_MS) setPower(DIMMED);
-  if (power == DIMMED && (int32_t)(now - lastActiveMs) > (int32_t)OFF_AFTER_MS) setPower(SLEEP);
+  // Idle dimming / screen off (signed compare: wake() may stamp a newer time than this loop's `now`).
+  if (offAfterMs() && screen != SETUP) {
+    if (power == AWAKE && (int32_t)(now - lastActiveMs) > (int32_t)dimAfterMs()) setPower(DIMMED);
+    if (power == DIMMED && (int32_t)(now - lastActiveMs) > (int32_t)offAfterMs()) setPower(SLEEP);
+  }
 
   // Data / activity changes.
   char act[12];
@@ -568,9 +823,33 @@ void loop() {
 
   if (power == SLEEP) { delay(30); return; }
 
-  if (dataVersion != lastVersion || now - lastStaticMs > 60000 || lastStaticMs == 0) {
-    lastVersion = dataVersion;
-    lastStaticMs = now ? now : 1;
+  // Home gauge eases toward the selected limit's value (also plays on boot and when switching provider).
+  float target = 0;
+  {
+    portENTER_CRITICAL(&dataMux);
+    if (data.n > 0) { int i = sel % data.n; target = leftOf(data.items[i]); }
+    portEXIT_CRITICAL(&dataMux);
+  }
+  if (target < 0) target = 0;
+  bool animating = false;
+  if (fabsf(dispLeft - target) > 0.4f) {
+    float step = (target - dispLeft) * 0.30f;
+    if (fabsf(step) < 0.8f) step = step < 0 ? -0.8f : 0.8f;
+    dispLeft += step;
+    if (fabsf(dispLeft - target) < 0.8f) dispLeft = target;
+    animating = true;
+  } else dispLeft = target;
+  bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
+  if (chargeAnimMs && !charging) { chargeAnimMs = 0; dirty = true; }
+
+  bool frameDue = now - lastDrawMs > 60;
+  if (screen == HOME && (animating || charging) && frameDue) dirty = true;
+  static uint32_t pulseMs = 0;
+  if (batCharging && (screen == HOME || screen == BARS) && now - pulseMs > 500) { pulseMs = now; dirty = true; }
+  if (dataVersion != lastVersion || now - lastDrawMs > 60000 || lastDrawMs == 0) { lastVersion = dataVersion; dirty = true; }
+  if (dirty && frameDue) {
+    dirty = false;
+    lastDrawMs = now ? now : 1;
     drawStatic();
   }
   stepAnimation(now, act);
