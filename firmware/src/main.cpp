@@ -1511,6 +1511,9 @@ void setup() {
   pageA = (uint16_t *)ps_malloc(W * H * 2);  // page slides (pageA mirrors the panel)
   pageB = (uint16_t *)ps_malloc(W * H * 2);
   if (!pageA || !pageB) { free(pageA); free(pageB); pageA = pageB = nullptr; }
+  // Only the glass is ever converted into a page, but a sideways slide shows the neighbour page's
+  // corners inside the glass: they must be black, not what PSRAM held before a soft reset.
+  else { memset(pageA, 0, W * H * 2); memset(pageB, 0, W * H * 2); }
   initRows();
 
   touch.setPins(TP_RESET, TP_INT);
