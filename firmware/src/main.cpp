@@ -1,0 +1,380 @@
+// petorb: Codex-pet desk companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
+// Shows AI usage limits (fed by the Mac-side bridge) as rings around an animated pet.
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <Wire.h>
+#include <esp_partition.h>
+
+#include "Arduino_GFX_Library.h"
+#include "TouchDrvCSTXXX.hpp"
+#include "pin_config.h"
+
+#if __has_include("secrets.h")
+#include <HTTPClient.h>
+#include <WiFi.h>
+
+#include "secrets.h"
+#define HAVE_WIFI 1
+#endif
+
+// ---------------------------------------------------------------- display
+static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+static Arduino_CO5300 *gfx = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+static Arduino_Canvas *cv;  // static layer (rings + text); the pet is blitted over it
+static uint16_t *bg;        // == cv framebuffer
+
+static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
+static const int PET_RW = 288, PET_RH = 312;  // 192x208 cell scaled by 3/2
+static const int PET_X = CX - PET_RW / 2, PET_Y = CY - PET_RH / 2;
+static uint16_t *petRect;
+
+static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
+static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLUE = 0x041F;
+
+// ---------------------------------------------------------------- pet blob
+enum PetState : uint8_t { IDLE, RUN_R, RUN_L, WAVE, JUMP, FAILED, WAITING, RUNNING, REVIEW, LOOK_R, LOOK_L, N_STATES };
+
+struct Pet {
+  bool ok = false;
+  uint16_t w = 0, h = 0, n = 0;
+  uint16_t frames[16] = {};
+  const uint16_t *start[16] = {};
+} pet;
+
+static bool petInit() {
+  const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "pet");
+  if (!p) return false;
+  const void *ptr = nullptr;
+  esp_partition_mmap_handle_t handle;
+  if (esp_partition_mmap(p, 0, p->size, ESP_PARTITION_MMAP_DATA, &ptr, &handle) != ESP_OK) return false;
+  const uint8_t *b = (const uint8_t *)ptr;
+  if (memcmp(b, "PETB", 4) != 0) return false;
+  memcpy(&pet.w, b + 4, 2);
+  memcpy(&pet.h, b + 6, 2);
+  memcpy(&pet.n, b + 8, 2);
+  if (pet.n == 0 || pet.n > 16 || pet.w != 192 || pet.h != 208) return false;
+  size_t off = 10 + 2 * pet.n;
+  for (int i = 0; i < pet.n; i++) {
+    memcpy(&pet.frames[i], b + 10 + 2 * i, 2);
+    pet.start[i] = (const uint16_t *)(b + off);
+    off += (size_t)pet.frames[i] * pet.w * pet.h * 2;
+  }
+  return off <= p->size;
+}
+
+// ---------------------------------------------------------------- shared data
+struct Item {
+  char name[16];
+  char label[12];
+  float used;
+  uint32_t resetIn;  // seconds, at receive time
+  uint32_t rxMs;
+};
+struct Data {
+  Item items[8];
+  uint8_t n = 0;
+  char activity[12] = "idle";
+  bool ok = false;
+};
+static Data data;
+static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t dataVersion = 0;
+
+static void applyJson(const char *json) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json)) return;
+  Data d;
+  d.ok = doc["ok"] | false;
+  strlcpy(d.activity, doc["activity"] | "idle", sizeof d.activity);
+  for (JsonObject p : doc["providers"].as<JsonArray>()) {
+    for (JsonObject w : p["windows"].as<JsonArray>()) {
+      if (d.n >= 8) break;
+      Item &it = d.items[d.n++];
+      strlcpy(it.name, p["name"] | "?", sizeof it.name);
+      strlcpy(it.label, w["label"] | "", sizeof it.label);
+      it.used = w["used"] | 0.0f;
+      it.resetIn = w["resetIn"] | 0;
+      it.rxMs = millis();
+    }
+  }
+  portENTER_CRITICAL(&dataMux);
+  data = d;
+  dataVersion++;
+  portEXIT_CRITICAL(&dataMux);
+}
+
+// ---------------------------------------------------------------- static layer
+static uint16_t usageColor(float used) { return used < 60 ? C_GREEN : used < 85 ? C_YELLOW : C_RED; }
+
+static void drawRing(int r1, int r2, float frac, uint16_t color, bool show) {
+  // Rings start at 12 o'clock and run clockwise. Drawn straight into the framebuffer.
+  for (int y = CY - r1; y <= CY + r1; y++) {
+    if (y < 0 || y >= H) continue;
+    for (int x = CX - r1; x <= CX + r1; x++) {
+      if (x < 0 || x >= W) continue;
+      float dx = x - CX + 0.5f, dy = y - CY + 0.5f;
+      float d2 = dx * dx + dy * dy;
+      if (d2 > (float)r1 * r1 || d2 < (float)r2 * r2) continue;
+      float a = atan2f(dx, -dy);
+      if (a < 0) a += TWO_PI;
+      bg[y * W + x] = (show && a / TWO_PI <= frac) ? color : C_TRACK;
+    }
+  }
+}
+
+static void centerText(const char *s, int y, uint8_t size, uint16_t color) {
+  int16_t x1, y1;
+  uint16_t tw, th;
+  cv->setTextSize(size);
+  cv->getTextBounds(s, 0, 0, &x1, &y1, &tw, &th);
+  cv->setTextColor(color);
+  cv->setCursor(CX - (int)tw / 2 - x1, y);
+  cv->print(s);
+}
+
+static void fmtRemain(uint32_t sec, char *out, size_t n) {
+  uint32_t d = sec / 86400, h = (sec % 86400) / 3600, m = (sec % 3600) / 60;
+  if (d) snprintf(out, n, "%ud %uh", (unsigned)d, (unsigned)h);
+  else if (h) snprintf(out, n, "%uh %um", (unsigned)h, (unsigned)m);
+  else snprintf(out, n, "%um", (unsigned)m);
+}
+
+static int page = 0;       // 0 = pet + rings, 1 = list
+static int sel = 0;        // item shown in the text / outer ring
+static bool pttHeld = false;
+
+static void drawStatic() {
+  Data d;
+  portENTER_CRITICAL(&dataMux);
+  d = data;
+  portEXIT_CRITICAL(&dataMux);
+
+  cv->fillScreen(C_BLACK);
+  if (page == 0) {
+    if (d.n == 0) {
+      drawRing(228, 212, 0, C_TRACK, false);
+      centerText(d.ok ? "no limits" : "waiting for bridge", 40, 2, C_DIM);
+    } else {
+      sel %= d.n;
+      const Item &a = d.items[sel];
+      const Item &b = d.items[(sel + 1) % d.n];
+      drawRing(228, 212, a.used / 100.0f, usageColor(a.used), true);
+      if (d.n > 1) drawRing(208, 194, b.used / 100.0f, usageColor(b.used), true);
+      char top[40], bot[40], rem[16];
+      snprintf(top, sizeof top, "%s %s %d%%", a.name, a.label, (int)(a.used + 0.5f));
+      uint32_t el = (millis() - a.rxMs) / 1000;
+      fmtRemain(a.resetIn > el ? a.resetIn - el : 0, rem, sizeof rem);
+      snprintf(bot, sizeof bot, "resets in %s", rem);
+      centerText(top, 40, 2, C_WHITE);
+      centerText(bot, H - 62, 2, C_DIM);
+    }
+  } else {
+    centerText("usage", 50, 3, C_WHITE);
+    for (int i = 0; i < d.n && i < 6; i++) {
+      char line[48], rem[16];
+      uint32_t el = (millis() - d.items[i].rxMs) / 1000;
+      fmtRemain(d.items[i].resetIn > el ? d.items[i].resetIn - el : 0, rem, sizeof rem);
+      snprintf(line, sizeof line, "%s %s %d%% %s", d.items[i].name, d.items[i].label, (int)(d.items[i].used + 0.5f), rem);
+      centerText(line, 110 + i * 40, 2, usageColor(d.items[i].used));
+    }
+  }
+  if (pttHeld) drawRing(232, 226, 1.0f, C_BLUE, true);
+  cv->flush();
+}
+
+// ---------------------------------------------------------------- animation
+static PetState baseState(const char *act) {
+  if (!strcmp(act, "running")) return RUNNING;
+  if (!strcmp(act, "waiting")) return WAITING;
+  if (!strcmp(act, "review")) return REVIEW;
+  if (!strcmp(act, "failed")) return FAILED;
+  return IDLE;
+}
+
+static PetState curState = IDLE;
+static int curFrame = 0;
+static bool oneShot = false;
+static uint32_t nextFrameMs = 0, nextIdleEventMs = 0;
+
+static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; nextFrameMs = 0; }
+
+static void drawPetFrame() {
+  if (!pet.ok || page != 0) return;
+  const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
+  for (int y = 0; y < PET_RH; y++) {
+    memcpy(petRect + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
+    const uint16_t *row = src + (y * 2 / 3) * pet.w;
+    uint16_t *dst = petRect + y * PET_RW;
+    for (int x = 0; x < PET_RW; x++) {
+      uint16_t px = row[x * 2 / 3];
+      if (px) dst[x] = px;
+    }
+  }
+  gfx->draw16bitRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
+}
+
+static void stepAnimation(uint32_t now, const char *act) {
+  if (now < nextFrameMs) return;
+  nextFrameMs = now + 120;
+  drawPetFrame();
+  if (!pet.ok) return;
+  curFrame++;
+  if (curFrame >= pet.frames[curState]) {
+    curFrame = 0;
+    if (oneShot) { oneShot = false; curState = baseState(act); }
+  }
+  if (!oneShot && curState != baseState(act)) { curState = baseState(act); curFrame = 0; }
+  if (!oneShot && curState == IDLE && now > nextIdleEventMs) {
+    nextIdleEventMs = now + 6000 + random(6000);
+    int r = random(3);
+    playOnce(r == 0 ? LOOK_R : r == 1 ? LOOK_L : WAVE);
+  }
+}
+
+// ---------------------------------------------------------------- input
+static TouchDrvCST92xx touch;
+
+static bool pwrPressed() {
+  Wire.beginTransmission(TCA9554_ADDR);
+  Wire.write((uint8_t)0x00);  // input port register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)TCA9554_ADDR, (uint8_t)1) != 1) return false;
+  return Wire.read() & (1 << TCA_PWR_BIT);
+}
+
+// ---------------------------------------------------------------- power / sleep
+enum Power { AWAKE, DIMMED, SLEEP };
+static Power power = AWAKE;
+static uint32_t lastActiveMs = 0;
+static const uint32_t DIM_AFTER_MS = 30000, OFF_AFTER_MS = 60000;
+static const uint8_t BRIGHT = 160, BRIGHT_DIM = 20;
+
+static void setPower(Power p) {
+  if (p == power) return;
+  if (power == SLEEP) gfx->displayOn();
+  power = p;
+  if (p == AWAKE) gfx->setBrightness(BRIGHT);
+  else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
+  else gfx->displayOff();
+}
+static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
+
+// ---------------------------------------------------------------- wifi poller
+#ifdef HAVE_WIFI
+static void wifiTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      HTTPClient http;
+      http.setTimeout(5000);
+      if (http.begin(BRIDGE_URL) && http.GET() == 200) applyJson(http.getString().c_str());
+      http.end();
+    }
+    vTaskDelay(pdMS_TO_TICKS(10000));
+  }
+}
+#endif
+
+// ---------------------------------------------------------------- main
+void setup() {
+  Serial.begin(115200);
+  pinMode(BOOT_PIN, INPUT_PULLUP);
+  Wire.begin(IIC_SDA, IIC_SCL);
+  Wire.setClock(400000);
+
+  if (!gfx->begin()) Serial.println("gfx begin failed");
+  gfx->setBrightness(BRIGHT);
+  cv = new Arduino_Canvas(W, H, gfx, 0, 0);
+  cv->begin(GFX_SKIP_OUTPUT_BEGIN);
+  bg = cv->getFramebuffer();
+  petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+
+  touch.setPins(TP_RESET, TP_INT);
+  if (!touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) Serial.println("touch init failed");
+
+  pet.ok = petInit();
+  Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
+  if (!pet.ok) {
+    cv->fillScreen(C_BLACK);
+    centerText("pet.bin not flashed", CY, 2, C_YELLOW);
+    cv->flush();
+  }
+  lastActiveMs = millis();
+  drawStatic();
+#ifdef HAVE_WIFI
+  xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 1, nullptr, 0);
+#endif
+}
+
+void loop() {
+  static uint32_t lastVersion = ~0u, lastStaticMs = 0, lastTouchMs = 0, bootDownMs = 0, pwrDownMs = 0;
+  static bool touchDown = false, bootDown = false, pwrDown = false;
+  static String line;
+  uint32_t now = millis();
+
+  // USB serial feed (dev mode): one JSON object per line.
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      if (line.length() && line[0] == '{') applyJson(line.c_str());
+      line = "";
+    } else if (line.length() < 4096) line += c;
+  }
+
+  // Touch: first contact wakes; a tap while awake cycles the shown item.
+  static int16_t tx[1], ty[1];
+  bool touching = (now - lastTouchMs > 20) && touch.getPoint(tx, ty, 1) > 0;
+  if (now - lastTouchMs > 20) lastTouchMs = now;
+  if (touching && !touchDown) {
+    touchDown = true;
+    bool wasAwake = (power == AWAKE);
+    wake();
+    if (wasAwake) { sel++; playOnce(WAVE); lastStaticMs = 0; }
+  } else if (!touching) touchDown = false;
+  if (touching) lastActiveMs = now;
+
+  // BOOT button: short = switch page, hold = push-to-talk (voice capture is a TODO).
+  bool boot = digitalRead(BOOT_PIN) == LOW;
+  if (boot && !bootDown) { bootDown = true; bootDownMs = now; }
+  if (boot && bootDown && !pttHeld && now - bootDownMs > 600) { pttHeld = true; wake(); lastStaticMs = 0; Serial.println("ptt: start"); }
+  if (!boot && bootDown) {
+    bootDown = false;
+    if (pttHeld) { pttHeld = false; Serial.println("ptt: end"); }
+    else { wake(); page = !page; }
+    lastStaticMs = 0;
+  }
+
+  // PWR button: short press toggles screen sleep (hold ~6s still powers off via the PMIC).
+  bool pwr = pwrPressed();
+  if (pwr && !pwrDown) { pwrDown = true; pwrDownMs = now; }
+  if (!pwr && pwrDown) {
+    pwrDown = false;
+    if (now - pwrDownMs < 1500) { if (power == SLEEP) wake(); else setPower(SLEEP); }
+  }
+
+  // Idle dimming / screen off.
+  if (power == AWAKE && now - lastActiveMs > DIM_AFTER_MS) setPower(DIMMED);
+  if (power == DIMMED && now - lastActiveMs > OFF_AFTER_MS) setPower(SLEEP);
+
+  // Data / activity changes.
+  char act[12];
+  portENTER_CRITICAL(&dataMux);
+  strlcpy(act, data.activity, sizeof act);
+  portEXIT_CRITICAL(&dataMux);
+  static char lastAct[12] = "idle";
+  if (strcmp(act, lastAct)) {
+    if (!strcmp(act, "waiting")) wake();  // approval needed: light up
+    strlcpy(lastAct, act, sizeof lastAct);
+  }
+
+  if (power == SLEEP) { delay(30); return; }
+
+  if (dataVersion != lastVersion || now - lastStaticMs > 60000 || lastStaticMs == 0) {
+    lastVersion = dataVersion;
+    lastStaticMs = now ? now : 1;
+    drawStatic();
+  }
+  stepAnimation(now, act);
+  delay(5);
+}
