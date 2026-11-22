@@ -113,8 +113,18 @@ const slim = (s) => ({ ok: s.ok, activity: s.activity, providers: s.providers.ma
 const si = process.argv.indexOf('--serial');
 if (si > 0) {
   const dev = process.argv[si + 1];
-  execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl']);
-  const out = fs.openSync(dev, 'w');
-  setInterval(() => { try { fs.writeSync(out, JSON.stringify(slim(state)) + '\n'); } catch (e) { console.error('serial:', e.message); } }, 3000);
-  console.log(`serial -> ${dev}`);
+  let out = null;
+  const open = () => {
+    try {
+      execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl'], { stdio: 'ignore' });
+      out = fs.openSync(dev, 'w');
+      console.log(`serial -> ${dev}`);
+    } catch { out = null; }
+  };
+  open();
+  // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
+  setInterval(() => {
+    if (out === null) return open();
+    try { fs.writeSync(out, JSON.stringify(slim(state)) + '\n'); } catch { try { fs.closeSync(out); } catch {} out = null; }
+  }, 3000);
 }
