@@ -15,7 +15,11 @@ const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.met
 
 let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
 let activity = 'idle';
-let target = null; // thread voice messages are sent to: the most recently used live thread
+let liveThreads = []; // live T3 threads, most recently used first: { id, title, status }
+const TARGET_FILE = new URL('.voice-target', import.meta.url);
+let targetMode = 'latest'; // 'latest' or a thread id chosen on the device
+try { targetMode = fs.readFileSync(TARGET_FILE, 'utf8').trim() || 'latest'; } catch {}
+const resolveTarget = () => (targetMode !== 'latest' && liveThreads.find((t) => t.id === targetMode)) || liveThreads[0] || null;
 
 const SHORT_PROVIDER = { Antigravity: 'AG' };
 const shortName = (n) => SHORT_PROVIDER[n] || (n.length > 8 ? n.slice(0, 8) : n);
@@ -68,10 +72,11 @@ async function pollActivity() {
   });
   ws.close();
   activity = moodOf(snap.threads);
-  const liveThreads = snap.threads.filter((t) => !t.archivedAt && !t.deletedAt);
   const stamp = (t) => Date.parse(t.latestUserMessageAt || t.updatedAt || 0) || 0;
-  const top = liveThreads.sort((a, b) => stamp(b) - stamp(a))[0];
-  target = top ? { id: top.id, title: top.title || '', status: top.status } : null;
+  liveThreads = snap.threads
+    .filter((t) => !t.archivedAt && !t.deletedAt)
+    .sort((a, b) => stamp(b) - stamp(a))
+    .map((t) => ({ id: t.id, title: t.title || '', status: t.status }));
   state.activity = activity;
 }
 
@@ -105,7 +110,8 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
   const send = (obj) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
-  if (u.pathname === '/state') return send({ ...state, voice: voiceOut() });
+  if (u.pathname === '/state') return send({ ...state, voice: voiceOut(), threads: threadsOut(), target: targetMode });
+  if (u.pathname === '/voice/target') { setTarget(u.searchParams.get('id') || 'latest'); return send({ threads: threadsOut(), target: targetMode, voice: voiceOut() }); }
   if (u.pathname === '/voice' && req.method === 'POST') {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -122,11 +128,19 @@ http.createServer(async (req, res) => {
     for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) console.log(`device URL: http://${a.address}:${PORT}/state?key=${key}`);
 });
 
-const voice = createVoice({ t3: T3, token, getTarget: () => target, onChange: () => pushSerial() });
+const voice = createVoice({ t3: T3, token, getTarget: resolveTarget, onChange: () => pushSerial() });
+const RUNNING = ['preparing', 'queued', 'starting', 'running', 'waiting'];
+const threadsOut = () => liveThreads.slice(0, 8).map((t) => ({ id: t.id, t: [...t.title].slice(0, 36).join(''), r: RUNNING.includes(t.status) ? 1 : 0 }));
+function setTarget(id) {
+  targetMode = id && id !== 'latest' ? id : 'latest';
+  try { fs.writeFileSync(TARGET_FILE, targetMode); } catch {}
+  voice.retarget(resolveTarget());
+  pushSerial();
+}
 const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text.length > 480 ? voice.state.text.slice(0, 479) + '…' : voice.state.text, to: voice.state.to, err: voice.state.err } : undefined);
 
 // Drop fields the firmware ignores so a line stays small.
-const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
+const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), threads: threadsOut(), target: targetMode, providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });
 
 // Dev mode: `node bridge.mjs --serial /dev/cu.usbmodemXXXX` pushes one JSON line every 3s over USB.
 let pushSerial = () => {};
@@ -153,6 +167,7 @@ if (si > 0) {
         rbuf = rbuf.subarray(nl + 1);
         if (line.startsWith('@@SEND ')) voice.confirm(Number(line.slice(7)));
         else if (line.startsWith('@@CANCEL ')) voice.cancel(Number(line.slice(9)));
+        else if (line.startsWith('@@TARGET ')) setTarget(line.slice(9).trim());
       }
     }
   };

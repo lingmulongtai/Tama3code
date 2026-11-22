@@ -108,6 +108,13 @@ export function createVoice({ t3, token, getTarget, onChange }) {
       }
     },
 
+    // The chat was changed on the device while a message waits for approval.
+    retarget(target) {
+      if (!pending || !target) return;
+      pending.target = target;
+      set({ to: target.title || '' });
+    },
+
     cancel(id) {
       if (pending && pending.id === id) pending = null;
       return set({ st: 'cancelled' });

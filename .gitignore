@@ -9,3 +9,4 @@ firmware/data/
 !assets/**/*.bin
 .DS_Store
 assets/pet-src/
+bridge/.voice-target
