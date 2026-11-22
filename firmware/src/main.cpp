@@ -101,19 +101,75 @@ struct Data {
   char vto[64] = "";
   char verr[64] = "";
   uint8_t vrun = 0;  // the chosen chat is working right now (steer / queue choice)
-  struct Thr { char id[64]; char title[48]; uint8_t run; } thr[8];
+  struct Thr { char id[64]; char title[112]; uint8_t run; } thr[8];
   uint8_t nThr = 0;
   char target[64] = "latest";  // chosen chat id on the bridge, or "latest"
+  struct Pr { char repo[24]; uint16_t num; char title[184]; char chk[8]; uint8_t conflict, review; } prs[8];
+  uint8_t nPr = 0;
 };
+
+// One chat's recent messages (fetched on demand for the detail view).
+struct Detail {
+  char id[64] = "";
+  char title[184] = "";
+  char st[16] = "";
+  char err[64] = "";
+  uint8_t n = 0;
+  uint8_t user[12];     // 1 = written by the user
+  uint16_t off[12];     // message i starts at text + off[i]
+  char text[4608] = "";
+};
+static Detail det;
+static volatile uint32_t detVersion = 0;
+
+// strlcpy that never cuts a UTF-8 character in half (a torn byte renders as garbage).
+static void u8cpy(char *dst, const char *src, size_t cap) {
+  size_t n = strlen(src);
+  if (n >= cap) {
+    n = cap - 1;
+    while (n > 0 && ((uint8_t)src[n] & 0xC0) == 0x80) n--;
+  }
+  memcpy(dst, src, n);
+  dst[n] = 0;
+}
 static Data data;
 static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t dataVersion = 0;
 
+static void applyDetail(JsonObject o) {
+  Detail *t = new Detail;
+  u8cpy(t->id, o["id"] | "", sizeof t->id);
+  u8cpy(t->title, o["t"] | "", sizeof t->title);
+  u8cpy(t->st, o["st"] | "", sizeof t->st);
+  u8cpy(t->err, o["err"] | "", sizeof t->err);
+  size_t used = 0;
+  for (JsonArray m : o["m"].as<JsonArray>()) {
+    if (t->n >= 12) break;
+    const char *x = m[1] | "";
+    size_t room = sizeof t->text - used;
+    if (room < 8) break;
+    t->user[t->n] = !strcmp(m[0] | "", "u");
+    t->off[t->n] = used;
+    u8cpy(t->text + used, x, room);
+    used += strlen(t->text + used) + 1;
+    t->n++;
+  }
+  portENTER_CRITICAL(&dataMux);
+  det = *t;
+  detVersion++;
+  portEXIT_CRITICAL(&dataMux);
+  delete t;
+}
+
+// Runs on the loop (USB) and on Wi-Fi tasks with small stacks: the big structs live on the heap.
 static void applyJson(const char *json, uint8_t src) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, json);
   if (err) return;
-  Data d;
+  if (doc["detail"].is<JsonObject>()) applyDetail(doc["detail"]);
+  if (!doc["providers"].is<JsonArray>() && !doc["voice"] && !doc["threads"].is<JsonArray>()) return;
+  Data *dp = new Data;
+  Data &d = *dp;
   if (!doc["providers"].is<JsonArray>()) {  // e.g. a voice-only reply: keep what we have
     portENTER_CRITICAL(&dataMux);
     d = data;
@@ -140,18 +196,31 @@ static void applyJson(const char *json, uint8_t src) {
     for (JsonObject t : doc["threads"].as<JsonArray>()) {
       if (d.nThr >= 8) break;
       strlcpy(d.thr[d.nThr].id, t["id"] | "", sizeof d.thr[0].id);
-      strlcpy(d.thr[d.nThr].title, t["t"] | "", sizeof d.thr[0].title);
+      u8cpy(d.thr[d.nThr].title, t["t"] | "", sizeof d.thr[0].title);
       d.thr[d.nThr].run = t["r"] | 0;
       d.nThr++;
     }
     strlcpy(d.target, doc["target"] | "latest", sizeof d.target);
   }
+  if (doc["prs"].is<JsonArray>()) {
+    d.nPr = 0;
+    for (JsonObject p : doc["prs"].as<JsonArray>()) {
+      if (d.nPr >= 8) break;
+      Data::Pr &q = d.prs[d.nPr++];
+      u8cpy(q.repo, p["r"] | "", sizeof q.repo);
+      q.num = p["n"] | 0;
+      u8cpy(q.title, p["t"] | "", sizeof q.title);
+      u8cpy(q.chk, p["c"] | "", sizeof q.chk);
+      q.conflict = p["m"] | 0;
+      q.review = p["rv"] | 0;
+    }
+  }
   JsonObject v = doc["voice"];
   if (v) {
     d.vid = v["id"] | 0;
     strlcpy(d.vst, v["st"] | "", sizeof d.vst);
-    strlcpy(d.vtext, v["text"] | "", sizeof d.vtext);
-    strlcpy(d.vto, v["to"] | "", sizeof d.vto);
+    u8cpy(d.vtext, v["text"] | "", sizeof d.vtext);
+    u8cpy(d.vto, v["to"] | "", sizeof d.vto);
     strlcpy(d.verr, v["err"] | "", sizeof d.verr);
     d.vrun = v["run"] | 0;
   }
@@ -159,6 +228,7 @@ static void applyJson(const char *json, uint8_t src) {
   data = d;
   dataVersion++;
   portEXIT_CRITICAL(&dataMux);
+  delete dp;
 }
 
 // ---------------------------------------------------------------- settings (NVS)
@@ -205,7 +275,7 @@ static void saveCfg() {
 }
 
 // ---------------------------------------------------------------- screens
-enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS };
+enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS, TLIST, DETAIL, PRS };  // TLIST/DETAIL: chats, PRS: pull requests
 static Screen threadsReturn = SETTINGS;  // where the chat picker returns to
 static int thrScroll = 0;
 static Screen screen = HOME;
@@ -533,6 +603,9 @@ static uint32_t vsMs = 0, vId = 0, vBaseId = 0;
 static char vText[1536], vTo[64], vErr[64];
 static uint8_t vRun = 0;  // chosen chat is working now: offer QUEUE / STEER instead of SEND
 static const uint32_t VOICE_CONFIRM_MS = 3000;
+static char detId[64] = "";      // chat shown in the detail view
+static char voiceTo[64] = "";    // a recording made from the detail view goes to this chat
+static Screen voiceReturn = HOME;  // where the voice flow ends up afterwards
 
 static const uint8_t *JP_FONT = u8g2_font_b16_t_japanese3;  // 16 px at 1x: crisp, and the most kanji
 static const int JP_LINE_H = 21, V_VISIBLE = 11, V_TEXT_X = 93, V_TEXT_W = 280, V_TEXT_Y = 92;
@@ -592,27 +665,40 @@ static void jtc(const char *s, int cx, int y, uint16_t color) {
   jt(s, cx - (x1 + (int)w) / 2, y, color);
 }
 
-// Wrap vText once, when it arrives (not every frame).
-static void wrapVoiceText() {
+// Break `s` into lines at most maxW px wide (and at '\n'). Line k is s[starts[k] .. +lens[k]) with
+// offsets relative to `s`; returns how many of the `cap` slots were filled. Measuring is slow, so
+// callers wrap once when text arrives, not every frame.
+static int wrapText(const char *s, int maxW, int *starts, int *lens, int cap) {
   jpFont();
-  int i = 0, len = strlen(vText), n = 0;
-  while (i < len && n < 96) {
-    int start = i, w = 0, end = i;
+  int i = 0, len = strlen(s), n = 0;
+  while (i < len && n < cap) {
+    int start = i, w = 0, end = i, lastSp = -1;
     while (i < len) {
-      if (vText[i] == '\n') { end = i; i++; goto lineDone; }
-      int cl = utf8Len(vText[i]);
-      int gw = glyphW(vText + i, cl);
-      if (w + gw > V_TEXT_W && i > start) break;
+      if (s[i] == '\n') { end = i; i++; goto lineDone; }
+      int cl = utf8Len(s[i]);
+      if (i + cl > len) cl = len - i;
+      int gw = glyphW(s + i, cl);
+      if (w + gw > maxW && i > start) {
+        // don't split an English word: go back to the last space if it is not too far back
+        bool midWord = cl == 1 && s[i] != ' ' && (uint8_t)s[i - 1] < 0x80 && s[i - 1] != ' ';
+        if (midWord && lastSp > start + (i - start) / 2) { end = lastSp; i = lastSp; }
+        break;
+      }
+      if (s[i] == ' ') lastSp = i + 1;
       w += gw;
       i += cl;
       end = i;
     }
   lineDone:
-    vLineStart[n] = start;
-    vLineLen[n] = end - start;
+    starts[n] = start;
+    lens[n] = end - start;
     n++;
   }
   cv->setUTF8Print(false);
+  return n;
+}
+static void wrapVoiceText() {
+  int n = wrapText(vText, V_TEXT_W, vLineStart, vLineLen, 96);
   vNLines = n ? n : 1;
   vScroll = 0;
 }
@@ -752,10 +838,13 @@ static void flushDiff() {
     y = y1;
   }
 }
-static void drawThreads();
+static void drawThreads(const Data &d);
+static void drawChatList(const Data &d);
+static void drawDetail();
+static void drawPrs(const Data &d);
 static void drawStatic() {
   uint32_t t0 = micros();
-  Data d;
+  static Data d;  // only the loop draws; too big for the stack
   portENTER_CRITICAL(&dataMux);
   d = data;
   portEXIT_CRITICAL(&dataMux);
@@ -767,8 +856,12 @@ static void drawStatic() {
     case SETTINGS: drawSettings(); break;
     case SETUP: drawSetup(); break;
     case VOICE: drawVoice(); break;
-    case THREADS: drawThreads(); break;
+    case THREADS: drawThreads(d); break;
+    case TLIST: drawChatList(d); break;
+    case DETAIL: drawDetail(); break;
+    case PRS: drawPrs(d); break;
   }
+  if (pttHeld && screen == DETAIL) drawDial(1.0f, true, P_ORANGE);  // talking to this chat
 
   uint32_t t1 = micros();
   if (shown && !forceFullFlush && screen == shownScreen) {
@@ -1025,7 +1118,8 @@ static uint32_t upChunks() { return (micSamples() * 2 + UP_CHUNK - 1) / UP_CHUNK
 
 // The bridge checks every chunk and asks again ("@@RESEND ...") for any that were damaged.
 static void uploadSerialInline() {
-  Serial.printf("@@VOICE %u\n", (unsigned)(micSamples() * 2));
+  if (voiceTo[0]) Serial.printf("@@VOICE %u %s\n", (unsigned)(micSamples() * 2), voiceTo);
+  else Serial.printf("@@VOICE %u\n", (unsigned)(micSamples() * 2));
   for (uint32_t i = 0; i < upChunks(); i++) sendChunk(i);
   Serial.printf("@@END %lu\n", (unsigned long)upChunks());
 }
@@ -1052,6 +1146,7 @@ static void voiceUploadTask(void *) {
   const uint8_t *d = (const uint8_t *)micData();
   String url;
   if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
+    if (voiceTo[0]) url += String("&to=") + voiceTo;
     HTTPClient http;
     http.setTimeout(25000);
     if (http.begin(url)) {
@@ -1101,17 +1196,39 @@ static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
   xTaskCreate(voiceCtlTask, "vctl", 6144, j, 1, nullptr);
 }
 
+// Chat detail: over USB the bridge answers "@@DETAIL <id>" with a {"detail": ...} line; over Wi-Fi a
+// small task GETs /thread. The detail view asks again every few seconds while it is open.
+static uint32_t detReqMs = 0;
+static volatile bool detBusy = false;
+static void detailTask(void *) {
+  char id[64];
+  strlcpy(id, detId, sizeof id);
+  String url;
+  if (WiFi.status() == WL_CONNECTED && bridgeUrl("/thread", 0, url, id)) {
+    HTTPClient http;
+    http.setTimeout(20000);
+    if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
+    http.end();
+  }
+  detBusy = false;
+  vTaskDelete(nullptr);
+}
+static void requestDetail() {
+  detReqMs = millis();
+  if (!detId[0]) return;
+  if (useSerial()) { Serial.printf("@@DETAIL %s\n", detId); return; }
+  if (detBusy || WiFi.status() != WL_CONNECTED) return;
+  detBusy = true;
+  if (xTaskCreate(detailTask, "det", 8192, nullptr, 1, nullptr) != pdPASS) detBusy = false;
+}
+
 // ---- chat picker: choose which T3 chat voice messages go to
 static const int PICK_X = 83, PICK_W = 300, PICK_H = 34, PICK_Y0 = 62, PICK_PITCH = 40, PICK_ROWS = 7;
 static const int PICK_FIXED = 2;  // "latest", "new chat"
 static int pickCount() { int n; portENTER_CRITICAL(&dataMux); n = data.nThr + PICK_FIXED; portEXIT_CRITICAL(&dataMux); return n; }
 static int maxPickScroll() { int m = pickCount() - PICK_ROWS; return m > 0 ? m : 0; }
 
-static void drawThreads() {
-  Data d;
-  portENTER_CRITICAL(&dataMux);
-  d = data;
-  portEXIT_CRITICAL(&dataMux);
+static void drawThreads(const Data &d) {
   pt("SEND TO", CX, 34, 2, P_WHITE);
   int total = d.nThr + PICK_FIXED;
   for (int r = 0; r < PICK_ROWS; r++) {
@@ -1156,6 +1273,141 @@ static void pickTap(int x, int y) {
   voiceCtl("TARGET", 0, id);
   screen = threadsReturn;
   dirty = true;
+}
+
+// ---- chat list (swipe in from the right) -> one chat's recent messages
+static int listScroll = 0, prScroll = 0;
+static int maxScroll(int n, int rows) { return n > rows ? n - rows : 0; }
+static void drawScrollBar(int x, int y0, int h, int scroll, int total, int rows) {
+  if (total <= rows) return;
+  cv->fillRect(x, y0, 4, h, P_TRACK);
+  int bh = h * rows / total;
+  if (bh < 10) bh = 10;
+  cv->fillRect(x, y0 + (h - bh) * scroll / maxScroll(total, rows), 4, bh, P_DIM);
+}
+static bool runningSt(const char *s) {
+  return !strcmp(s, "running") || !strcmp(s, "preparing") || !strcmp(s, "queued") || !strcmp(s, "starting") || !strcmp(s, "waiting");
+}
+
+static void drawChatList(const Data &d) {
+  pt("CHATS", CX, 34, 2, P_WHITE);
+  if (!d.nThr) { pt(linkFresh() ? "no chats" : "no link", CX, CY - 7, 2, P_DIM); return; }
+  for (int r = 0; r < PICK_ROWS; r++) {
+    int idx = listScroll + r;
+    if (idx >= d.nThr) break;
+    const Data::Thr &th = d.thr[idx];
+    int y = PICK_Y0 + r * PICK_PITCH;
+    cv->fillRect(PICK_X, y, PICK_W, PICK_H, P_TRACK);
+    cv->fillRect(PICK_X, y, 4, PICK_H, th.run ? P_ORANGE : P_DIM);
+    char t[160];
+    fitLine(th.title[0] ? th.title : "(untitled)", PICK_W - (th.run ? 74 : 24), t, sizeof t);
+    jt(t, PICK_X + 14, y + 10, P_WHITE);
+    if (th.run) jt("作業中", PICK_X + PICK_W - 52, y + 10, P_ORANGE);
+  }
+  drawScrollBar(PICK_X + PICK_W + 8, PICK_Y0, PICK_ROWS * PICK_PITCH - 6, listScroll, d.nThr, PICK_ROWS);
+  pt("tap to open", CX, 392, 2, P_DIM);
+}
+
+static const int D_X = 93, D_W = 276, D_Y = 84, D_VISIBLE = 12, D_MAXL = 200;
+static Detail detShown;  // the copy being drawn (loop only)
+static uint32_t detShownVer = 0;
+static char detTitleHint[112] = "";  // from the list, until the detail arrives
+static int dStart[D_MAXL], dLen[D_MAXL];
+static uint8_t dKind[D_MAXL];  // 0 agent, 1 user, 2 gap between messages
+static int dN = 0, dScroll = 0;
+static int maxDetScroll() { return maxScroll(dN, D_VISIBLE); }
+
+static void wrapDetail() {
+  bool atEnd = dN == 0 || dScroll >= maxDetScroll();  // follow new messages unless scrolled back
+  int n = 0;
+  for (int i = 0; i < detShown.n && n < D_MAXL - 1; i++) {
+    if (n) { dStart[n] = 0; dLen[n] = 0; dKind[n] = 2; n++; }
+    int k = wrapText(detShown.text + detShown.off[i], D_W, dStart + n, dLen + n, D_MAXL - n);
+    for (int j = 0; j < k; j++) { dStart[n + j] += detShown.off[i]; dKind[n + j] = detShown.user[i]; }
+    n += k;
+  }
+  dN = n;
+  if (atEnd || dScroll > maxDetScroll()) dScroll = maxDetScroll();
+}
+
+static void openDetail(const char *id, const char *title) {
+  strlcpy(detId, id, sizeof detId);
+  u8cpy(detTitleHint, title, sizeof detTitleHint);
+  detShown.id[0] = 0;
+  detShownVer = detVersion - 1;  // pick up a cached copy of this chat at once
+  dN = 0;
+  dScroll = 0;
+  screen = DETAIL;
+  dirty = true;
+  requestDetail();
+}
+
+static void chatListTap(int x, int y) {
+  if (x < PICK_X || x > PICK_X + PICK_W) return;
+  int row = (y - PICK_Y0) / PICK_PITCH;
+  if (y < PICK_Y0 || row >= PICK_ROWS || (y - PICK_Y0) % PICK_PITCH > PICK_H) return;
+  int idx = listScroll + row;
+  char id[64], title[112];
+  portENTER_CRITICAL(&dataMux);
+  bool ok = idx < data.nThr;
+  if (ok) { strlcpy(id, data.thr[idx].id, sizeof id); strlcpy(title, data.thr[idx].title, sizeof title); }
+  portEXIT_CRITICAL(&dataMux);
+  if (ok) openDetail(id, title);
+}
+
+static void drawDetail() {
+  bool have = detShown.id[0] && !strcmp(detShown.id, detId);
+  const char *title = have && detShown.title[0] ? detShown.title : detTitleHint;
+  bool run = have && runningSt(detShown.st), failed = have && !strcmp(detShown.st, "failed");
+  char t[200];
+  fitLine(title[0] ? title : "(untitled)", (run || failed) ? D_W - 52 : D_W, t, sizeof t);
+  jt(t, D_X, 50, P_WHITE);
+  if (run) jt("作業中", D_X + D_W - 44, 50, P_ORANGE);
+  else if (failed) jt("失敗", D_X + D_W - 30, 50, P_RED);
+  cv->drawFastHLine(D_X, 74, D_W, P_TRACK);
+  if (!have) { pt("loading...", CX, CY - 7, 2, P_DIM); return; }
+  if (detShown.err[0]) { fitLine(detShown.err, D_W, t, sizeof t); jt(t, D_X, CY - 10, P_RED); return; }
+  if (!dN) { pt("no messages", CX, CY - 7, 2, P_DIM); return; }
+  static const uint16_t P_USER = RGB565(236, 196, 170);
+  for (int r = 0; r < D_VISIBLE; r++) {
+    int li = dScroll + r;
+    if (li >= dN) break;
+    if (dKind[li] == 2) continue;
+    int y = D_Y + r * JP_LINE_H;
+    char line[160];
+    int l = dLen[li] < 159 ? dLen[li] : 159;
+    memcpy(line, detShown.text + dStart[li], l);
+    line[l] = 0;
+    if (dKind[li] == 1) cv->fillRect(D_X - 8, y + 3, 3, 15, P_ORANGE);  // your messages
+    jt(line, D_X, y, dKind[li] == 1 ? P_USER : P_WHITE);
+  }
+  drawScrollBar(D_X + D_W + 6, D_Y, D_VISIBLE * JP_LINE_H, dScroll, dN, D_VISIBLE);
+  if (!pttHeld) jtc("下ボタン長押しでこのチャットに話す", CX, 350, P_DIM);
+}
+
+// ---- open pull requests (swipe in from the left)
+static const int PR_Y0 = 62, PR_PITCH = 52, PR_H = 46, PR_ROWS = 6;
+static void drawPrs(const Data &d) {
+  pt("PULL REQUESTS", CX, 34, 2, P_WHITE);
+  if (!d.nPr) { pt(linkFresh() ? "no open PRs" : "no link", CX, CY - 7, 2, P_DIM); return; }
+  for (int r = 0; r < PR_ROWS; r++) {
+    int idx = prScroll + r;
+    if (idx >= d.nPr) break;
+    const Data::Pr &p = d.prs[idx];
+    int y = PR_Y0 + r * PR_PITCH;
+    const char *word = p.conflict ? "conflict" : !strcmp(p.chk, "failing") ? "CI fail" : !strcmp(p.chk, "pending") ? "CI ..." : !strcmp(p.chk, "passing") ? "CI ok" : !strcmp(p.chk, "draft") ? "draft" : "";
+    uint16_t c = p.conflict || !strcmp(p.chk, "failing") ? P_RED : !strcmp(p.chk, "pending") ? P_YELLOW : !strcmp(p.chk, "passing") ? P_GREEN : P_DIM;
+    cv->fillRect(PICK_X, y, PICK_W, PR_H, P_TRACK);
+    cv->fillRect(PICK_X, y, 4, PR_H, c);
+    char t[200], m[48];
+    fitLine(p.title, PICK_W - 24, t, sizeof t);
+    jt(t, PICK_X + 14, y + 4, P_WHITE);
+    snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? "  review" : "");
+    fitLine(m, PICK_W - 90, t, sizeof t);
+    jt(t, PICK_X + 14, y + 25, P_DIM);
+    if (word[0]) jt(word, PICK_X + PICK_W - 68, y + 25, c);
+  }
+  drawScrollBar(PICK_X + PICK_W + 8, PR_Y0, PR_ROWS * PR_PITCH - 6, prScroll, d.nPr, PR_ROWS);
 }
 
 // ---------------------------------------------------------------- main
@@ -1204,10 +1456,49 @@ void setup() {
 }
 
 static void goHome() { screen = HOME; dirty = true; }
+// The voice flow is over: back to where it started (a chat's detail view shows the new message).
+static void endVoice() {
+  vs = V_NONE;
+  screen = voiceReturn == DETAIL && detId[0] ? DETAIL : HOME;
+  voiceReturn = HOME;
+  voiceTo[0] = 0;
+  dirty = true;
+  if (screen == DETAIL) detReqMs = 0;
+}
+
+// Swipes that start at the screen edge: top -> settings, right -> chats, left -> pull requests.
+// The opposite edge leads back. dir: 1 from the top, 2 from the right, 3 from the left, 4 from the bottom.
+static bool edgeSwipe(int dir) {
+  Screen to = screen;
+  switch (screen) {
+    case HOME:
+    case BARS: to = dir == 1 ? SETTINGS : dir == 2 ? TLIST : dir == 3 ? PRS : screen; break;
+    case TLIST: if (dir == 3) to = HOME; break;
+    case DETAIL: if (dir == 3) to = TLIST; break;
+    case PRS: if (dir == 2) to = HOME; break;
+    case SETTINGS: if (dir == 4) to = HOME; break;
+    default: break;
+  }
+  if (to == screen) return false;
+  if (to == TLIST && screen != DETAIL) listScroll = 0;
+  if (to == PRS) prScroll = 0;
+  screen = to;
+  dirty = true;
+  return true;
+}
 
 static void scrollBy(int d) {
   if (screen == VOICE) { int v = vScroll + d; vScroll = v < 0 ? 0 : v > maxVoiceScroll() ? maxVoiceScroll() : v; }
   else if (screen == THREADS) { int v = thrScroll + d; thrScroll = v < 0 ? 0 : v > maxPickScroll() ? maxPickScroll() : v; }
+  else if (screen == DETAIL) dScroll = constrain(dScroll + d, 0, maxDetScroll());
+  else if (screen == TLIST || screen == PRS) {
+    int n;
+    portENTER_CRITICAL(&dataMux);
+    n = screen == TLIST ? data.nThr : data.nPr;
+    portEXIT_CRITICAL(&dataMux);
+    int &sc = screen == TLIST ? listScroll : prScroll;
+    sc = constrain(sc + d, 0, maxScroll(n, screen == TLIST ? PICK_ROWS : PR_ROWS));
+  }
   dirty = true;
 }
 
@@ -1299,11 +1590,13 @@ void loop() {
     } else if (line.length() < 12288) line += c;
   }
 
-  // Touch. First contact wakes. Home: ring = next limit, pet = jump, elsewhere = pet looks there.
-  // Lists (voice text, chat picker) scroll by a vertical drag, or by circling a finger around the
-  // edge (clockwise = down, counter-clockwise = up). A short, still touch is a tap, handled on release.
+  // Touch. First contact wakes. Home: pet = jump, the info lines at the bottom = next limit, elsewhere
+  // the pet looks there. Swipes from an edge switch screens (see edgeSwipe). Lists scroll by a vertical
+  // drag; the voice text and chat picker also by circling a finger around the edge (clockwise = down).
+  // A short, still touch is a tap, handled on release.
   static int16_t tx[1], ty[1];
-  static int zone = 0;  // 0 look, 1 ring, 2 pet
+  static int zone = 0;  // 0 look, 2 pet
+  static bool swiped = false;
   static int startX = 0, startY = 0, lastY = 0, gMode = 0;  // gMode: 1 circle (outer area), 2 vertical drag
   static float maxMove = 0, yAccum = 0;
   static bool tapValid = false;
@@ -1318,26 +1611,25 @@ void loop() {
       bool wasAwake = (power == AWAKE);
       wake();
       zone = -1;
-      startX = tx[0]; startY = ty[0]; lastY = ty[0]; maxMove = 0; yAccum = 0; lastAng = NAN; angAccum = 0;
-      { float dx = tx[0] - CX, dy = ty[0] - CY; gMode = (dx * dx + dy * dy > 150.0f * 150.0f) ? 1 : 2; }
+      startX = tx[0]; startY = ty[0]; lastY = ty[0]; maxMove = 0; yAccum = 0; lastAng = NAN; angAccum = 0; swiped = false;
+      { float dx = tx[0] - CX, dy = ty[0] - CY; gMode = (screen == VOICE || screen == THREADS) && dx * dx + dy * dy > 150.0f * 150.0f ? 1 : 2; }
       tapValid = wasAwake;
       if (wasAwake) {
         if (screen == HOME) {
           float dx = tx[0] - CX, dy = ty[0] - CY;
-          if (dx * dx + dy * dy > 190.0f * 190.0f) { zone = 1; sel++; dirty = true; }
-          else if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
+          if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
           else zone = 0;
         } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
         else if (screen == SETUP) { stopPortal(); screen = SETTINGS; dirty = true; }
         else if (screen == VOICE && vs == V_TEXT) {
-          if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+          if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
           else {
             float dx = tx[0] - CX, dy = ty[0] - CY;
             bool inBand = ty[0] >= BTN_Y - 4 && ty[0] <= BTN_Y + BTN_H + 4 && dx * dx + dy * dy < 215.0f * 215.0f;
             int hit = -1;  // 0 cancel, 1 send/queue, 2 steer
             if (inBand && vRun) { for (int b = 0; b < 3; b++) if (tx[0] >= BTN3_X[b] && tx[0] <= BTN3_X[b] + BTN3_W) hit = b; }
             else if (inBand) { if (tx[0] >= BTN_CANCEL_X && tx[0] <= BTN_CANCEL_X + BTN_W) hit = 0; else if (tx[0] >= BTN_SEND_X && tx[0] <= BTN_SEND_X + BTN_W) hit = 1; }
-            if (hit == 0) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+            if (hit == 0) { voiceCtl("CANCEL", vId); endVoice(); }
             else if (hit > 0) { voiceCtl("SEND", vId, !vRun ? "" : hit == 2 ? "steer" : "queue"); vs = V_SENDING; vsMs = now; dirty = true; }
           }
         }
@@ -1348,7 +1640,16 @@ void loop() {
 
     float mv = hypotf((float)(tx[0] - startX), (float)(ty[0] - startY));
     if (mv > maxMove) maxMove = mv;
-    bool scrollable = (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS;
+    if (tapValid && !swiped) {
+      int dx = tx[0] - startX, dy = ty[0] - startY, dir = 0;
+      const int EDGE = 90, GO = 60;
+      if (startY < EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
+      else if (startX > W - EDGE && dx < -GO && -dx > 2 * abs(dy)) dir = 2;
+      else if (startX < EDGE && dx > GO && dx > 2 * abs(dy)) dir = 3;
+      else if (startY > H - EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+      if (dir && edgeSwipe(dir)) { swiped = true; tapValid = false; zone = -1; }
+    }
+    bool scrollable = (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS;
     if (scrollable && tapValid) {
       float dx = tx[0] - CX, dy = ty[0] - CY;
       if (gMode == 1 && dx * dx + dy * dy > 80.0f * 80.0f) {
@@ -1374,6 +1675,8 @@ void loop() {
   } else if (!touching) {
     if (touchDown && tapValid && maxMove < 14) {  // a tap (released without moving)
       if (screen == THREADS) pickTap(startX, startY);
+      else if (screen == TLIST) chatListTap(startX, startY);
+      else if (screen == HOME && startY >= 378 && startY <= 452 && abs(startX - CX) < 150) { sel++; dirty = true; }  // info lines: next limit
       else if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto && startY >= 50 && startY <= 82 && startX >= V_TEXT_X && startX <= V_TEXT_X + V_TEXT_W) {
         threadsReturn = VOICE; thrScroll = 0; screen = THREADS; dirty = true;  // tap the title: change the chat
       }
@@ -1389,7 +1692,8 @@ void loop() {
     if (micStart()) {
       pttHeld = true;
       vs = V_REC;
-      if (screen != HOME) screen = HOME;  // the orange ring lives on the home screen
+      if (screen == DETAIL) { strlcpy(voiceTo, detId, sizeof voiceTo); voiceReturn = DETAIL; }
+      else { voiceTo[0] = 0; voiceReturn = HOME; screen = HOME; }  // the orange ring lives on the home screen
       dirty = true;
     }
   }
@@ -1411,7 +1715,7 @@ void loop() {
       }
     }
     else if (vs == V_TEXT) {
-      if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+      if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
       else { voiceCtl("SEND", vId, vRun ? "queue" : ""); vs = V_SENDING; vsMs = now; }  // approve (a busy chat gets it queued)
     }
     else {
@@ -1424,6 +1728,7 @@ void loop() {
         portEXIT_CRITICAL(&dataMux);
         int pages = pageCount(n);
         if (screen == THREADS) { screen = threadsReturn; dirty = true; }
+        else if (screen == DETAIL) screen = TLIST;
         else if (screen == HOME) { screen = BARS; usagePage = 0; }
         else if (screen == BARS && usagePage + 1 < pages) usagePage++;
         else { if (screen == SETUP) stopPortal(); screen = HOME; }
@@ -1454,7 +1759,7 @@ void loop() {
       } else if (e.shortPress) {
         wake();
         if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
-        else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+        else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); endVoice(); }
         else { pwrSleptMs = now; setPower(SLEEP); }
       }
     }
@@ -1522,14 +1827,29 @@ void loop() {
     }
     portEXIT_CRITICAL(&dataMux);
     if (needWrap) wrapVoiceText();  // measuring glyphs is slow: never inside the critical section
-    if (vs == V_NONE) goHome();
+    if (vs == V_NONE) endVoice();
     if (vUpFailed && vs == V_UP) { vUpFailed = false; strlcpy(vErr, vUpErr, sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_UP && now - vsMs > 60000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_SENDING && now - vsMs > 15000) { strlcpy(vErr, "send timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_TEXT && cfg.voiceAuto && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId, vRun ? "queue" : ""); vs = V_SENDING; vsMs = now; }
-    if (vs == V_DONE && now - vsMs > 2500) { vs = V_NONE; goHome(); }
-    if (vs == V_ERR && now - vsMs > 3500) { vs = V_NONE; goHome(); }
+    if (vs == V_DONE && now - vsMs > 2500) { endVoice(); }
+    if (vs == V_ERR && now - vsMs > 3500) { endVoice(); }
     if (screen == VOICE && (vs != V_TEXT || cfg.voiceAuto)) dirty = true;  // animated states redraw continuously
+  }
+
+  // Detail view: show a new copy of the chat when it arrives, and keep asking while it is open.
+  if (screen == DETAIL) {
+    uint32_t dv = detVersion;
+    if (dv != detShownVer) {
+      detShownVer = dv;
+      bool mine;
+      portENTER_CRITICAL(&dataMux);
+      mine = !strcmp(det.id, detId);
+      if (mine) detShown = det;
+      portEXIT_CRITICAL(&dataMux);
+      if (mine) { wrapDetail(); dirty = true; }
+    }
+    if (power != SLEEP && (detReqMs == 0 || now - detReqMs > 4000)) requestDetail();
   }
 
   if (power == SLEEP) { delay(30); return; }
