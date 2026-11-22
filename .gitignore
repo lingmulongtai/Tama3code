@@ -1,0 +1,11 @@
+.venv/
+.pio/
+node_modules/
+bridge/.token.json
+bridge/.bridge-key
+firmware/include/secrets.h
+firmware/data/
+*.bin
+!assets/**/*.bin
+.DS_Store
+assets/pet-src/
