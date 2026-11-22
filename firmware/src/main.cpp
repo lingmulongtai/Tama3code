@@ -22,6 +22,9 @@
 #include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
 #endif
 
+// The UI keeps a few KB of state on the stack (Data snapshots); the default 8 KB loop stack overflowed.
+SET_LOOP_TASK_STACK_SIZE(24 * 1024);
+
 // ---------------------------------------------------------------- display
 static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
 static Arduino_CO5300 *gfx = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
