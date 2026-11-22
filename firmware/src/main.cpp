@@ -90,7 +90,7 @@ struct Data {
   bool ok = false;
   uint32_t vid = 0;  // voice session id from the bridge (0 = none)
   char vst[12] = "";
-  char vtext[200] = "";
+  char vtext[1536] = "";
   char vto[64] = "";
   char verr[64] = "";
 };
@@ -143,6 +143,7 @@ struct Settings {
   String ssid, pass, url;
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
+  bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
 };
 static Settings cfg;
 static SemaphoreHandle_t cfgMtx;
@@ -161,6 +162,7 @@ static void loadCfg() {
   cfg.url = prefs.getString("url", "");
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
+  cfg.voiceAuto = prefs.getBool("vauto", false);
   prefs.end();
 #ifdef WIFI_SSID
   if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
@@ -175,6 +177,7 @@ static void saveCfg() {
   prefs.putString("url", cfg.url);
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
+  prefs.putBool("vauto", cfg.voiceAuto);
   prefs.end();
 }
 
@@ -364,7 +367,7 @@ static void drawBars(const Data &d) {
 }
 
 // Settings rows (touch targets share these rectangles).
-static const int SET_X = 83, SET_W = 300, SET_H = 46, SET_Y0 = 74, SET_PITCH = 54, SET_ROWS = 5;
+static const int SET_X = 83, SET_W = 300, SET_H = 38, SET_Y0 = 66, SET_PITCH = 46, SET_ROWS = 6;
 static String wifiStatusLine() {
   if (cfg.ssid.isEmpty()) return "not configured";
   if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
@@ -376,18 +379,19 @@ static void drawSettings() {
   snprintf(rows[0], 32, "Wi-Fi setup");
   snprintf(rows[1], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
   snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
-  snprintf(rows[3], 32, "Forget Wi-Fi");
-  snprintf(rows[4], 32, "Back");
+  snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
+  snprintf(rows[4], 32, "Forget Wi-Fi");
+  snprintf(rows[5], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
     int y = SET_Y0 + i * SET_PITCH;
     cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
-    cv->fillRect(SET_X, y, 4, SET_H, i == 4 ? P_DIM : P_BLUE);
+    cv->fillRect(SET_X, y, 4, SET_H, i == SET_ROWS - 1 ? P_DIM : P_BLUE);
     pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
   }
   String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
   if (ssid.length() > 14) ssid = ssid.substring(0, 14);
-  pt(("Wi-Fi " + ssid).c_str(), CX, 352, 2, P_DIM);
-  pt(wifiStatusLine().c_str(), CX, 372, 2, P_DIM);
+  pt(("Wi-Fi " + ssid).c_str(), CX, 358, 2, P_DIM);
+  pt(wifiStatusLine().c_str(), CX, 378, 2, P_DIM);
 }
 
 // ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
@@ -486,41 +490,81 @@ static void drawSetup() {
 enum VState { V_NONE, V_REC, V_UP, V_TEXT, V_SENDING, V_DONE, V_ERR };
 static VState vs = V_NONE;
 static uint32_t vsMs = 0, vId = 0, vBaseId = 0;
-static char vText[200], vTo[64], vErr[64];
+static char vText[1536], vTo[64], vErr[64];
 static const uint32_t VOICE_CONFIRM_MS = 3000;
 
-static const uint8_t *JP_FONT = u8g2_font_unifont_t_japanese2;
+static const uint8_t *JP_FONT = u8g2_font_b12_t_japanese2;  // 12 px, small enough for long prompts
+static const int JP_LINE_H = 17, V_VISIBLE = 14, V_TEXT_X = 93, V_TEXT_W = 280, V_TEXT_Y = 92;
+static int vLineStart[96], vLineLen[96], vNLines = 0, vScroll = 0;
 
-// Japanese text (UTF-8) in 16 px Unifont. (x, y) = top-left.
+// Japanese text (UTF-8). (x, y) = top-left.
 static void jt(const char *s, int x, int y, uint16_t color) {
   cv->setFont(JP_FONT);
   cv->setUTF8Print(true);
   cv->setTextColor(color);
-  cv->setCursor(x, y + 13);
+  cv->setCursor(x, y + 11);
   cv->print(s);
   cv->setUTF8Print(false);
 }
 
-// Greedy wrap by display width (ASCII 8 px, everything else 16 px). Returns line count.
-static int wrapJp(const char *s, int maxW, int *starts, int *lens, int maxLines) {
-  int n = 0, i = 0, len = strlen(s);
-  while (i < len && n < maxLines) {
-    int start = i, w = 0;
+static int utf8Len(uint8_t c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
+
+// Width of one UTF-8 glyph in the current font (measured, so lines never overflow or overlap).
+static int glyphW(const char *p, int cl) {
+  char b[5];
+  memcpy(b, p, cl);
+  b[cl] = 0;
+  if (b[0] == ' ') return 4;
+  int16_t x1, y1;
+  uint16_t w, h;
+  cv->getTextBounds(b, 0, 0, &x1, &y1, &w, &h);
+  return (w ? w : 6) + 1;
+}
+
+// Wrap vText once, when it arrives (not every frame).
+static void wrapVoiceText() {
+  cv->setFont(JP_FONT);
+  cv->setUTF8Print(true);
+  int i = 0, len = strlen(vText), n = 0;
+  while (i < len && n < 96) {
+    int start = i, w = 0, end = i;
     while (i < len) {
-      uint8_t c = s[i];
-      int cl = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-      int cw = c < 0x80 ? 8 : 16;
-      if (w + cw > maxW) break;
-      w += cw;
+      if (vText[i] == '\n') { end = i; i++; goto lineDone; }
+      int cl = utf8Len(vText[i]);
+      int gw = glyphW(vText + i, cl);
+      if (w + gw > V_TEXT_W && i > start) break;
+      w += gw;
       i += cl;
+      end = i;
     }
-    if (i == start) i += 1;
-    starts[n] = start;
-    lens[n] = i - start;
+  lineDone:
+    vLineStart[n] = start;
+    vLineLen[n] = end - start;
     n++;
   }
-  return n;
+  cv->setUTF8Print(false);
+  vNLines = n ? n : 1;
+  vScroll = 0;
 }
+
+static void fitLine(const char *s, int maxW, char *out, size_t cap) {
+  cv->setFont(JP_FONT);
+  cv->setUTF8Print(true);
+  int i = 0, w = 0, len = strlen(s);
+  while (i < len) {
+    int cl = utf8Len(s[i]);
+    int gw = glyphW(s + i, cl);
+    if (w + gw > maxW || (size_t)(i + cl + 1) >= cap) break;
+    w += gw;
+    i += cl;
+  }
+  memcpy(out, s, i);
+  out[i] = 0;
+  cv->setUTF8Print(false);
+}
+
+static const int BTN_Y = 360, BTN_H = 36, BTN_W = 104, BTN_CANCEL_X = 118, BTN_SEND_X = 244;
+static int maxVoiceScroll() { return vNLines > V_VISIBLE ? vNLines - V_VISIBLE : 0; }
 
 static void drawVoice() {
   uint32_t now = millis();
@@ -533,28 +577,49 @@ static void drawVoice() {
   if (vs == V_ERR) {
     drawDial(1.0f, true, P_RED);
     pt("VOICE ERROR", CX, CY - 40, 2, P_RED);
-    pt(vErr, CX, CY - 7, 2, P_DIM);
+    char e[48];
+    fitLine(vErr, 260, e, sizeof e);
+    jt(e, CX - 130, CY - 4, P_DIM);
     return;
   }
-  if (vs == V_TEXT) {
+  if (vs != V_TEXT) return;
+
+  if (cfg.voiceAuto) {
     float left = 1.0f - (float)(now - vsMs) / VOICE_CONFIRM_MS;
     drawDial(left < 0 ? 0 : left, true, P_WHITE);  // countdown to sending
-    char to[80];
-    snprintf(to, sizeof to, "> %s", vTo);
-    int st[8], ln[8];
-    // target thread (single line, clipped) then the recognised text
-    int tn = wrapJp(to, 270, st, ln, 1);
-    char tl[80];
-    snprintf(tl, sizeof tl, "%.*s", ln[0], to + st[0]);
-    jt(tl, 98, 58, P_DIM);
-    int n = wrapJp(vText, 270, st, ln, 6);
-    for (int i = 0; i < n; i++) {
-      char line[80];
-      snprintf(line, sizeof line, "%.*s", ln[i] < 79 ? ln[i] : 79, vText + st[i]);
-      jt(line, 98, 98 + i * 24, P_WHITE);
-    }
-    (void)tn;
+  } else {
+    drawDial(0, false);
+  }
+  char to[96], tl[96];
+  snprintf(to, sizeof to, "> %s", vTo);
+  fitLine(to, V_TEXT_W, tl, sizeof tl);
+  jt(tl, V_TEXT_X, 62, P_DIM);
+
+  for (int r = 0; r < V_VISIBLE; r++) {
+    int li = vScroll + r;
+    if (li >= vNLines) break;
+    char line[160];
+    int l = vLineLen[li] < 159 ? vLineLen[li] : 159;
+    memcpy(line, vText + vLineStart[li], l);
+    line[l] = 0;
+    jt(line, V_TEXT_X, V_TEXT_Y + r * JP_LINE_H, P_WHITE);
+  }
+  if (vNLines > V_VISIBLE) {  // scroll bar
+    int th = V_VISIBLE * JP_LINE_H;
+    cv->fillRect(378, V_TEXT_Y, 4, th, P_TRACK);
+    int h = th * V_VISIBLE / vNLines;
+    if (h < 10) h = 10;
+    int y = V_TEXT_Y + (th - h) * vScroll / maxVoiceScroll();
+    cv->fillRect(378, y, 4, h, P_DIM);
+  }
+  if (cfg.voiceAuto) {
     pt("tap to cancel", CX, 392, 2, P_DIM);
+  } else {
+    cv->fillRect(BTN_CANCEL_X, BTN_Y, BTN_W, BTN_H, P_TRACK);
+    cv->fillRect(BTN_CANCEL_X, BTN_Y, 4, BTN_H, P_RED);
+    pt("CANCEL", BTN_CANCEL_X + BTN_W / 2 + 2, BTN_Y + 11, 2, P_WHITE);
+    cv->fillRect(BTN_SEND_X, BTN_Y, BTN_W, BTN_H, RGB565(44, 110, 72));
+    pt("SEND", BTN_SEND_X + BTN_W / 2, BTN_Y + 11, 2, P_WHITE);
   }
 }
 
@@ -813,7 +878,7 @@ static void voiceCtl(const char *kind, uint32_t id) {
 
 // ---------------------------------------------------------------- main
 void setup() {
-  Serial.setRxBufferSize(8192);  // JSON lines arrive while a frame is being drawn
+  Serial.setRxBufferSize(16384);  // JSON lines arrive while a frame is being drawn
   Serial.begin(115200);
   cfgMtx = xSemaphoreCreateMutex();
   loadCfg();
@@ -835,6 +900,7 @@ void setup() {
   applyBrightness();
   cv = new Arduino_Canvas(W, H, gfx, 0, 0);
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
+  cv->setTextWrap(false);  // long text must never wrap back over other elements
   bg = cv->getFramebuffer();
   petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
@@ -861,14 +927,15 @@ static void settingsTap(int x, int y) {
     case 0: startPortal(); screen = SETUP; break;
     case 1: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
     case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
-    case 3:
+    case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
+    case 4:
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
       cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
       xSemaphoreGive(cfgMtx);
       saveCfg();
       wifiReconf = true;
       break;
-    case 4: goHome(); return;
+    case 5: goHome(); return;
   }
   dirty = true;
 }
@@ -876,6 +943,7 @@ static void settingsTap(int x, int y) {
 void loop() {
   static uint32_t lastVersion = ~0u, lastDrawMs = 0, lastTouchMs = 0, bootDownMs = 0;
   static bool touchDown = false, bootDown = false;
+  static float lastAng = NAN, angAccum = 0;  // circular-swipe scrolling
   static String line;
   uint32_t now = millis();
 
@@ -923,7 +991,7 @@ void loop() {
         for (size_t o = 0; o < n * 2; o += 4096) Serial.write((const uint8_t *)d + o, min((size_t)4096, n * 2 - o));
       }
       line = "";
-    } else if (line.length() < 4096) line += c;
+    } else if (line.length() < 12288) line += c;
   }
 
   // Touch. First contact wakes. Home: ring = next limit, pet = jump, elsewhere = pet looks there.
@@ -948,12 +1016,37 @@ void loop() {
           else zone = 0;
         } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
         else if (screen == SETUP) { stopPortal(); screen = SETTINGS; dirty = true; }
-        else if (screen == VOICE && vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+        else if (screen == VOICE && vs == V_TEXT) {
+          if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+          else {
+            float dx = tx[0] - CX, dy = ty[0] - CY;
+            bool inBand = ty[0] >= BTN_Y && ty[0] <= BTN_Y + BTN_H && dx * dx + dy * dy < 200.0f * 200.0f;
+            if (inBand && tx[0] >= BTN_CANCEL_X && tx[0] <= BTN_CANCEL_X + BTN_W) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+            else if (inBand && tx[0] >= BTN_SEND_X && tx[0] <= BTN_SEND_X + BTN_W) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; dirty = true; }
+          }
+        }
       }
     }
     lastActiveMs = now;
     if (zone == 0 && screen == HOME) lookAt(tx[0], ty[0]);
-  } else if (!touching) touchDown = false;
+    // Voice text: drag a finger around the screen -- clockwise scrolls down, counter-clockwise up.
+    if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) {
+      float dx = tx[0] - CX, dy = ty[0] - CY;
+      if (dx * dx + dy * dy > 80.0f * 80.0f) {
+        float a = atan2f(dx, -dy) * 180.0f / PI;
+        if (!isnan(lastAng)) {
+          float d = a - lastAng;
+          if (d > 180) d -= 360;
+          if (d < -180) d += 360;
+          angAccum += d;
+          const float DEG_PER_LINE = 9.0f;
+          while (angAccum >= DEG_PER_LINE) { if (vScroll < maxVoiceScroll()) vScroll++; angAccum -= DEG_PER_LINE; dirty = true; }
+          while (angAccum <= -DEG_PER_LINE) { if (vScroll > 0) vScroll--; angAccum += DEG_PER_LINE; dirty = true; }
+        }
+        lastAng = a;
+      }
+    }
+  } else if (!touching) { touchDown = false; lastAng = NAN; angAccum = 0; }
 
   // BOOT button: short = next screen, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
@@ -984,7 +1077,10 @@ void loop() {
         xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
       }
     }
-    else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+    else if (vs == V_TEXT) {
+      if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
+      else { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }  // approve
+    }
     else {
       bool wasAwake = (power == AWAKE);
       wake();
@@ -1024,6 +1120,7 @@ void loop() {
       } else if (e.shortPress) {
         wake();
         if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+        else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); vs = V_NONE; goHome(); }
         else { pwrSleptMs = now; setPower(SLEEP); }
       }
     }
@@ -1072,29 +1169,32 @@ void loop() {
   }
 
   // Voice session progress (driven by what the bridge reports).
+  if (vs == V_REC || pttHeld) lastActiveMs = now;  // never dim or sleep while recording
   if (vs != V_NONE && vs != V_REC) {
     lastActiveMs = now;  // keep the screen on while a voice message is in flight
     uint32_t dvid;
     char dst[12];
+    bool needWrap = false;
     portENTER_CRITICAL(&dataMux);
     dvid = data.vid;
     strlcpy(dst, data.vst, sizeof dst);
     if (dvid > vBaseId && (vs == V_UP || vs == V_TEXT || vs == V_SENDING)) {
-      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vId = dvid; vs = V_TEXT; vsMs = now; }
+      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vId = dvid; vs = V_TEXT; vsMs = now; needWrap = true; }
       else if (!strcmp(dst, "sending") && vs != V_SENDING) { vs = V_SENDING; vsMs = now; }
       else if (!strcmp(dst, "sent")) { vs = V_DONE; vsMs = now; }
       else if (!strcmp(dst, "cancelled")) { vs = V_NONE; }
       else if (!strcmp(dst, "error")) { strlcpy(vErr, data.verr, sizeof vErr); vs = V_ERR; vsMs = now; }
     }
     portEXIT_CRITICAL(&dataMux);
+    if (needWrap) wrapVoiceText();  // measuring glyphs is slow: never inside the critical section
     if (vs == V_NONE) goHome();
     if (vUpFailed && vs == V_UP) { vUpFailed = false; strlcpy(vErr, vUpErr, sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_UP && now - vsMs > 25000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_SENDING && now - vsMs > 15000) { strlcpy(vErr, "send timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
-    if (vs == V_TEXT && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }
+    if (vs == V_TEXT && cfg.voiceAuto && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }
     if (vs == V_DONE && now - vsMs > 2500) { vs = V_NONE; goHome(); }
     if (vs == V_ERR && now - vsMs > 3500) { vs = V_NONE; goHome(); }
-    if (screen == VOICE) dirty = true;
+    if (screen == VOICE && (vs != V_TEXT || cfg.voiceAuto)) dirty = true;  // animated states redraw continuously
   }
 
   if (power == SLEEP) { delay(30); return; }

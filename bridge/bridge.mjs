@@ -123,7 +123,7 @@ http.createServer(async (req, res) => {
 });
 
 const voice = createVoice({ t3: T3, token, getTarget: () => target, onChange: () => pushSerial() });
-const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text, to: voice.state.to, err: voice.state.err } : undefined);
+const voiceOut = () => (voice.state.id ? { id: voice.state.id, st: voice.state.st, text: voice.state.text.length > 480 ? voice.state.text.slice(0, 479) + '…' : voice.state.text, to: voice.state.to, err: voice.state.err } : undefined);
 
 // Drop fields the firmware ignores so a line stays small.
 const slim = (s) => ({ ok: s.ok, activity: s.activity, voice: voiceOut(), providers: s.providers.map((p) => ({ name: p.name, windows: p.windows.map((w) => ({ label: w.label, used: w.used, resetIn: w.resetIn })) })) });

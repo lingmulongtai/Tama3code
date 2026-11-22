@@ -15,7 +15,7 @@
 #ifndef MIC_MCLK_PIN
 #define MIC_MCLK_PIN 16
 #endif
-static const size_t MAX_SAMPLES = MIC_RATE * 20;  // 20 s
+static const size_t MAX_SAMPLES = MIC_RATE * 60;  // 60 s
 
 static I2SClass i2s;
 static double slotEnergy[4];
