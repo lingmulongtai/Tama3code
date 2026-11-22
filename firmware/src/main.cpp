@@ -284,6 +284,42 @@ static int sel = 0;        // item shown on the home page
 static bool pttHeld = false;
 static float holdFrac = -1;  // PWR hold progress (0..1) toward opening settings, -1 = not holding
 static bool dirty = true;  // static layer needs redrawing
+// A finger-driven page slide in progress (see beginSlide).
+static struct {
+  bool on = false, settling = false, commit = false;
+  uint8_t axis = 0;  // 0 horizontal, 1 vertical
+  int8_t sign = 1;   // direction the pages move in
+  Screen from = HOME, to = HOME;
+  float t = 0, v = 0;  // progress 0..1 and its speed (per second)
+  int shownPx = -1;
+  uint32_t lastMs = 0;
+} slide;
+// Pages in the panel's byte order (PSRAM). pageA always mirrors what the panel shows (kept up to date
+// by every flush), so a slide only has to render the page it pulls in, into pageB.
+static uint16_t *pageA = nullptr, *pageB = nullptr;
+static int16_t rowX0[466], rowX1[466];  // the part of each row inside the round glass (even-aligned)
+static void initRows() {
+  const int R2 = (W / 2) * (W / 2);
+  for (int y = 0; y < H; y++) {
+    int d = y - CY, r2 = R2 - d * d;
+    int half = r2 > 0 ? (int)sqrtf((float)r2) + 2 : 0;
+    int x0 = max(0, CX - half) & ~1, x1 = min(W, CX + half);
+    if (x1 & 1) x1++;
+    rowX0[y] = x0;
+    rowX1[y] = half ? x1 : x0;
+  }
+}
+// LE layer -> panel-order copy, two pixels at a time, only inside the glass.
+static void toPanelOrder(uint16_t *dst, const uint16_t *src) {
+  for (int y = 0; y < H; y++) {
+    const uint32_t *s32 = (const uint32_t *)(src + y * W + rowX0[y]);
+    uint32_t *d32 = (uint32_t *)(dst + y * W + rowX0[y]);
+    for (int i = 0, n = (rowX1[y] - rowX0[y]) / 2; i < n; i++) {
+      uint32_t v = s32[i];
+      d32[i] = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    }
+  }
+}
 static void composePet(bool be);
 
 // Animated values (home gauge): displayed % moves toward the target, charge sweep on plug-in.
@@ -835,6 +871,7 @@ static void pushSpan(int x0, int x1, int y0, int y1) {  // [x0, x1) x [y0, y1)
     uint16_t *out = bandBuf + (y - y0) * w;
     for (int i = 0; i < w; i++) out[i] = __builtin_bswap16(src[i]);
     memcpy(shown + y * W + minx, src, w * 2);
+    if (pageA) memcpy(pageA + y * W + minx, out, w * 2);
   }
   gfx->draw16bitBeRGBBitmap(minx, y0, bandBuf, w, h);
 }
@@ -858,8 +895,8 @@ static void drawThreads(const Data &d);
 static void drawChatList(const Data &d);
 static void drawDetail();
 static void drawPrs(const Data &d);
-static void drawStatic() {
-  uint32_t t0 = micros();
+// Draw the current screen into the static layer (bg) without sending it anywhere.
+static void renderLayer() {
   static Data d;  // only the loop draws; too big for the stack
   portENTER_CRITICAL(&dataMux);
   d = data;
@@ -878,7 +915,12 @@ static void drawStatic() {
     case PRS: drawPrs(d); break;
   }
   if (pttHeld && screen == DETAIL) drawDial(1.0f, true, P_ORANGE);  // talking to this chat
+}
 
+static void pushPage(const uint16_t *page);
+static void drawStatic() {
+  uint32_t t0 = micros();
+  renderLayer();
   uint32_t t1 = micros();
   if (shown && !forceFullFlush && screen == shownScreen) {
     flushDiff();
@@ -898,7 +940,10 @@ static void drawStatic() {
       memcpy(bg + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
     }
   }
-  cv->flush();
+  if (pageA) {  // into the mirror, then out of it (same speed as cv->flush, and the mirror stays exact)
+    toPanelOrder(pageA, bg);
+    pushPage(pageA);
+  } else cv->flush();
   perfFlushUs = micros() - t1;
   perfStaticUs = micros() - t0;
   if (withPet) for (int y = 0; y < PET_RH; y++) memcpy(bg + (PET_Y + y) * W + PET_X, petBg + y * PET_RW, PET_RW * 2);
@@ -1060,6 +1105,7 @@ static void panelOn() {
 
 static void setPower(Power p) {
   if (p == power) return;
+  if (p == SLEEP && slide.on) { slide.on = false; screen = slide.from; }  // panelOn redraws in full
   if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }  // visible: draw 0% before brightening
   if (power == SLEEP) panelOn();
   power = p;
@@ -1458,6 +1504,10 @@ void setup() {
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   shown = (uint16_t *)ps_malloc(W * H * 2);
   bandBuf = (uint16_t *)malloc(W * 8 * 2);  // internal RAM: pushed with DMA
+  pageA = (uint16_t *)ps_malloc(W * H * 2);  // page slides (pageA mirrors the panel)
+  pageB = (uint16_t *)ps_malloc(W * H * 2);
+  if (!pageA || !pageB) { free(pageA); free(pageB); pageA = pageB = nullptr; }
+  initRows();
 
   touch.setPins(TP_RESET, TP_INT);
   if (!touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) Serial.println("touch init failed");
@@ -1482,25 +1532,173 @@ static void endVoice() {
   if (screen == DETAIL) detReqMs = 0;
 }
 
-// Swipes that start at the screen edge: top -> settings, right -> chats, left -> pull requests.
-// The opposite edge leads back. dir: 1 from the top, 2 from the right, 3 from the left, 4 from the bottom.
-static bool edgeSwipe(int dir) {
-  Screen to = screen;
+// Swipes that start at the screen edge. Home: top -> settings, right -> chats, left -> pull requests,
+// bottom -> usage bars. The opposite edge leads back. dir: 1 from the top, 2 from the right, 3 from the
+// left, 4 from the bottom.
+static Screen edgeTarget(int dir) {
   switch (screen) {
-    case HOME:
-    case BARS: to = dir == 1 ? SETTINGS : dir == 2 ? TLIST : dir == 3 ? PRS : screen; break;
-    case TLIST: if (dir == 3) to = HOME; break;
-    case DETAIL: if (dir == 3) to = TLIST; break;
-    case PRS: if (dir == 2) to = HOME; break;
-    case SETTINGS: if (dir == 4) to = HOME; break;
-    default: break;
+    case HOME: return dir == 1 ? SETTINGS : dir == 2 ? TLIST : dir == 3 ? PRS : dir == 4 ? BARS : HOME;
+    case BARS: return dir == 1 ? HOME : dir == 2 ? TLIST : dir == 3 ? PRS : BARS;
+    case TLIST: return dir == 3 ? HOME : TLIST;
+    case DETAIL: return dir == 3 ? TLIST : DETAIL;
+    case PRS: return dir == 2 ? HOME : PRS;
+    case SETTINGS: return dir == 4 ? HOME : SETTINGS;
+    default: return screen;
   }
-  if (to == screen) return false;
+}
+static void prepareScreen(Screen to) {  // a screen entered by a swipe starts at its top
   if (to == TLIST && screen != DETAIL) listScroll = 0;
   if (to == PRS) prScroll = 0;
+  if (to == BARS && screen != BARS) usagePage = 0;
+}
+
+// ---- finger-driven page slides (like iOS). Both pages are rendered once into PSRAM, already
+// byte-swapped for the panel; each frame only copies the visible circle out of them at an offset and
+// DMAs it, so the page can follow the finger.
+static uint32_t perfCapUs = 0, perfRenderUs = 0;
+static void addPet(uint16_t *page) {  // the pet is drawn straight to the panel, not into the layer
+  if (!pet.ok || screen != HOME) return;
+  composePet(true);
+  for (int y = 0; y < PET_RH; y++) memcpy(page + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
+}
+
+// One row [x0, x0 + w) of the slide frame where page A has moved by px.
+static void slideRow(int r, int x0, int w, int px, uint16_t *out) {
+  int L = slide.axis ? H : W;
+  int offA = px * slide.sign, offB = offA - L * slide.sign;
+  if (slide.axis) {
+    int ra = r - offA;
+    const uint16_t *src = ra >= 0 && ra < H ? pageA + ra * W : pageB + (r - offB) * W;
+    memcpy(out, src + x0, w * 2);
+    return;
+  }
+  int x1 = x0 + w;
+  int a0 = max(x0, offA), a1 = min(x1, offA + W);  // page A covers [offA, offA + W)
+  if (a1 > a0) memcpy(out + (a0 - x0), pageA + r * W + (a0 - offA), (a1 - a0) * 2);
+  int b0 = max(x0, offB), b1 = min(x1, offB + W);
+  if (b1 > b0) memcpy(out + (b0 - x0), pageB + r * W + (b0 - offB), (b1 - b0) * 2);
+}
+
+// Send a frame in 8-row bands, each as wide as its widest row inside the glass (the corners outside
+// the round glass are never sent; the band's row nearest the centre is its widest).
+static void pushSlideFrame(int px) {
+  for (int y = 0; y < H; y += 8) {
+    int y1 = y + 8 < H ? y + 8 : H;
+    int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+    int x0 = rowX0[yc], w = rowX1[yc] - x0;
+    if (w <= 0) continue;
+    for (int r = y; r < y1; r++) slideRow(r, x0, w, px, bandBuf + (r - y) * w);
+    gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+  }
+}
+static void pushPage(const uint16_t *page) {
+  for (int y = 0; y < H; y += 8) {
+    int y1 = y + 8 < H ? y + 8 : H;
+    int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+    int x0 = rowX0[yc], w = rowX1[yc] - x0;
+    if (w <= 0) continue;
+    for (int r = y; r < y1; r++) memcpy(bandBuf + (r - y) * w, page + r * W + x0, w * 2);
+    gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+  }
+}
+
+// Render the page a swipe would pull in into pageB. Done when a finger lands near an edge, so the page
+// is ready by the time the finger starts moving (rendering + converting takes ~60 ms).
+static Screen preTo = HOME;
+static bool preReady = false;
+static void prerenderSlide(Screen to) {
+  Screen from = screen;
+  addPet(pageA);  // pageA mirrors the panel except the pet (drawn on its own): add it while bg is still ours
+  prepareScreen(to);
   screen = to;
-  dirty = true;
+  uint32_t r0 = micros();
+  renderLayer();
+  perfRenderUs = micros() - r0;
+  r0 = micros();
+  toPanelOrder(pageB, bg);
+  addPet(pageB);
+  perfCapUs = micros() - r0;
+  screen = from;
+  preTo = to;
+  preReady = true;
+  dirty = true;  // bg now holds the other page: ours is redrawn once the finger lets go
+}
+static int edgeDirAt(int x, int y) {  // which edge a touch at (x, y) could pull from (0 = none)
+  const int EDGE = 90;
+  int best = 0, bestD = EDGE;
+  int d[5] = {0, y, W - x, x, H - y};
+  for (int k = 1; k <= 4; k++)
+    if (d[k] < bestD && edgeTarget(k) != screen) { best = k; bestD = d[k]; }
+  return best;
+}
+
+static bool beginSlide(int dir) {
+  Screen to = edgeTarget(dir);
+  if (to == screen || !pageA || !pageB) return false;
+  if (!preReady || preTo != to) prerenderSlide(to);
+  preReady = false;
+  slide.from = screen;
+  slide.to = to;
+  slide.axis = dir == 1 || dir == 4;
+  slide.sign = dir == 1 || dir == 3 ? 1 : -1;
+  // bg still holds the pulled-in page's layer (nothing draws while preReady), finishSlide() needs it
+  slide.on = true;
+  slide.settling = false;
+  slide.t = slide.v = 0;
+  slide.shownPx = -1;
+  slide.lastMs = millis();
   return true;
+}
+
+static void dragSlide(int travel) {  // finger travel along the slide axis since touch-down
+  uint32_t now = millis();
+  float t = constrain((float)(travel * slide.sign) / (slide.axis ? H : W), 0.0f, 1.0f);
+  float dt = (now - slide.lastMs) / 1000.0f;
+  if (dt > 0.004f) { slide.v = 0.5f * slide.v + 0.5f * (t - slide.t) / dt; slide.lastMs = now; }
+  slide.t = t;
+}
+
+// Let go: finish when pulled past a third or flicked, otherwise spring back.
+static void releaseSlide() {
+  slide.settling = true;
+  slide.commit = (slide.t > 0.35f && slide.v > -0.8f) || slide.v > 1.2f;
+  slide.lastMs = millis();
+}
+
+// The panel now shows exactly one of the two pages: make the mirror and the diff cache say so, then
+// let the normal redraw continue on top of it.
+static void finishSlide() {
+  slide.on = false;
+  if (slide.commit) {
+    uint16_t *t = pageA; pageA = pageB; pageB = t;  // the pulled-in page is what the panel shows
+    if (shown) memcpy(shown, bg, W * H * 2);         // bg still holds its layer (rendered at the start)
+    screen = slide.to;
+  } else {
+    screen = slide.from;  // the mirror and the diff cache never changed; bg is redrawn below
+  }
+  shownScreen = screen;
+  forceFullFlush = false;
+  dirty = true;
+  if (screen == DETAIL) detReqMs = 0;
+}
+
+static void stepSlide() {
+  uint32_t now = millis();
+  if (slide.settling) {
+    float goal = slide.commit ? 1.0f : 0.0f;
+    float dt = (now - slide.lastMs) / 1000.0f;
+    slide.lastMs = now;
+    if (dt > 0.05f) dt = 0.05f;
+    float gap = goal - slide.t;
+    float step = gap * (1.0f - expf(-dt * 14.0f));  // ease out
+    float minStep = 1.5f * dt;                      // ...but never slower than 1.5 screens/s
+    if (fabsf(step) < minStep) step = gap > 0 ? minStep : -minStep;
+    if (fabsf(step) >= fabsf(gap)) step = gap;
+    slide.t += step;
+  }
+  int px = (int)lroundf(slide.t * (slide.axis ? H : W));
+  if (px != slide.shownPx) { pushSlideFrame(px); slide.shownPx = px; }
+  if (slide.settling && slide.t == (slide.commit ? 1.0f : 0.0f)) finishSlide();
 }
 
 static void scrollBy(int d) {
@@ -1617,7 +1815,7 @@ void loop() {
   }
 
   // Touch. First contact wakes. Home: pet = jump, the info lines at the bottom = next limit, elsewhere
-  // the pet looks there. Swipes from an edge switch screens (see edgeSwipe). Lists scroll by a vertical
+  // the pet looks there. Swipes from an edge pull in another screen (see beginSlide). Lists scroll by a vertical
   // drag; the voice text and chat picker also by circling a finger around the edge (clockwise = down).
   // A short, still touch is a tap, handled on release.
   static int16_t tx[1], ty[1];
@@ -1640,6 +1838,8 @@ void loop() {
       startX = tx[0]; startY = ty[0]; lastY = ty[0]; maxMove = 0; yAccum = 0; lastAng = NAN; angAccum = 0; swiped = false;
       { float dx = tx[0] - CX, dy = ty[0] - CY; gMode = (screen == VOICE || screen == THREADS) && dx * dx + dy * dy > 150.0f * 150.0f ? 1 : 2; }
       tapValid = wasAwake;
+      preReady = false;
+      if (wasAwake && pageA) { int pd = edgeDirAt(tx[0], ty[0]); if (pd) prerenderSlide(edgeTarget(pd)); }
       if (wasAwake) {
         if (screen == HOME) {
           float dx = tx[0] - CX, dy = ty[0] - CY;
@@ -1666,15 +1866,16 @@ void loop() {
 
     float mv = hypotf((float)(tx[0] - startX), (float)(ty[0] - startY));
     if (mv > maxMove) maxMove = mv;
-    if (tapValid && !swiped) {
+    if (tapValid && !swiped && !slide.on) {
       int dx = tx[0] - startX, dy = ty[0] - startY, dir = 0;
-      const int EDGE = 90, GO = 60;
+      const int EDGE = 90, GO = 14;  // the page starts moving as soon as the finger clearly heads inwards
       if (startY < EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
       else if (startX > W - EDGE && dx < -GO && -dx > 2 * abs(dy)) dir = 2;
       else if (startX < EDGE && dx > GO && dx > 2 * abs(dy)) dir = 3;
       else if (startY > H - EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
-      if (dir && edgeSwipe(dir)) { swiped = true; tapValid = false; zone = -1; }
+      if (dir && beginSlide(dir)) { swiped = true; tapValid = false; zone = -1; }
     }
+    if (slide.on && !slide.settling) dragSlide(slide.axis ? ty[0] - startY : tx[0] - startX);
     bool scrollable = (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS;
     if (scrollable && tapValid) {
       float dx = tx[0] - CX, dy = ty[0] - CY;
@@ -1707,6 +1908,8 @@ void loop() {
         threadsReturn = VOICE; thrScroll = 0; screen = THREADS; dirty = true;  // tap the title: change the chat
       }
     }
+    if (slide.on && !slide.settling) releaseSlide();
+    preReady = false;
     touchDown = false; lastAng = NAN; angAccum = 0; tapValid = false;
   }
 
@@ -1910,6 +2113,12 @@ void loop() {
   static uint32_t pulseMs = 0;
   if (batCharging && (screen == HOME || screen == BARS) && now - pulseMs > 500) { pulseMs = now; dirty = true; }
   if (dataVersion != lastVersion || now - lastDrawMs > 60000 || lastDrawMs == 0) { lastVersion = dataVersion; dirty = true; }
+  if (slide.on) {  // the slide owns the panel until it settles
+    stepSlide();
+    delay(1);
+    return;
+  }
+  if (preReady) { delay(1); return; }  // a finger rests on an edge: bg holds the page it may pull in
   if (dirty && frameDue) {
     dirty = false;
     lastDrawMs = now ? now : 1;
