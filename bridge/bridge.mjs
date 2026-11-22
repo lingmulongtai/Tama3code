@@ -5,13 +5,21 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
 import { createVoice, isRunning } from './voice.mjs';
+import { pair, renewIn, TOKEN_FILE } from './pair.mjs';
 
 const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
 const PORT = Number(process.env.PORT || 8787);
 const KEYFILE = new URL('.bridge-key', import.meta.url);
 let key = process.env.BRIDGE_KEY;
 if (!key) { try { key = fs.readFileSync(KEYFILE, 'utf8').trim(); } catch { key = crypto.randomBytes(12).toString('hex'); fs.writeFileSync(KEYFILE, key, { mode: 0o600 }); } }
-const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.meta.url), 'utf8')).access_token;
+const token = () => JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8')).access_token;
+// Keep the T3 token fresh on an always-on machine (needs the `t3` CLI on PATH).
+async function renewToken() {
+  if (renewIn() > 0) return;
+  try { await pair(T3); console.log('T3 token renewed'); } catch (e) { console.error('token renewal:', e.message); }
+}
+await renewToken();
+setInterval(renewToken, 6 * 3600e3);
 
 let state = { ok: false, updatedAt: 0, activity: 'idle', providers: [] };
 let activity = 'idle';
