@@ -821,17 +821,15 @@ static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
 static void setPower(Power p) {
   if (p == power) return;
-  if (p == AWAKE && power != AWAKE) {
-    // Gauge grows back in like a boot animation. Draw the 0% frame *before* the panel turns on (or
-    // brightens), otherwise the old, full gauge flashes for a frame.
-    dispLeft = 0;
-    drawStatic();
-  }
+  // The gauge grows back in from 0% like a boot animation. The 0% frame is prepared while the panel
+  // is off (at the moment it turns off), so waking only has to switch the panel on: no delay and no
+  // flash of the old value. From the dimmed state the panel is still visible, so draw it first.
+  if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }
   if (power == SLEEP) gfx->displayOn();
   power = p;
   if (p == AWAKE) applyBrightness();
   else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
-  else gfx->displayOff();
+  else { gfx->displayOff(); dispLeft = 0; drawStatic(); }
 }
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
