@@ -28,7 +28,7 @@ static uint16_t *bg;        // == cv framebuffer
 static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
 static const int PET_RW = 288, PET_RH = 312;  // 192x208 cell scaled by 3/2
 static const int PET_X = CX - PET_RW / 2, PET_Y = CY - PET_RH / 2;
-static uint16_t *petRect;
+static uint16_t *petRect, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
 static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLUE = 0x041F;
@@ -143,6 +143,7 @@ static void fmtRemain(uint32_t sec, char *out, size_t n) {
   else snprintf(out, n, "%um", (unsigned)m);
 }
 
+static void composePet();
 static int page = 0;       // 0 = pet + rings, 1 = list
 static int sel = 0;        // item shown in the text / outer ring
 static bool pttHeld = false;
@@ -183,7 +184,17 @@ static void drawStatic() {
     }
   }
   if (pttHeld) drawRing(232, 226, 1.0f, C_BLUE, true);
+  // Flush rings and the current pet frame together so the pet never blinks out.
+  bool withPet = pet.ok && page == 0;
+  if (withPet) {
+    composePet();
+    for (int y = 0; y < PET_RH; y++) {
+      memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
+      memcpy(bg + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
+    }
+  }
   cv->flush();
+  if (withPet) for (int y = 0; y < PET_RH; y++) memcpy(bg + (PET_Y + y) * W + PET_X, petBg + y * PET_RW, PET_RW * 2);
 }
 
 // ---------------------------------------------------------------- animation
@@ -202,8 +213,7 @@ static uint32_t nextFrameMs = 0, nextIdleEventMs = 0;
 
 static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; nextFrameMs = 0; }
 
-static void drawPetFrame() {
-  if (!pet.ok || page != 0) return;
+static void composePet() {
   const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
   for (int y = 0; y < PET_RH; y++) {
     memcpy(petRect + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
@@ -214,6 +224,11 @@ static void drawPetFrame() {
       if (px) dst[x] = px;
     }
   }
+}
+
+static void drawPetFrame() {
+  if (!pet.ok || page != 0) return;
+  composePet();
   gfx->draw16bitRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
 }
 
@@ -242,12 +257,15 @@ static TouchDrvCST92xx touch;
 static XPowersPMU pmu;
 static bool pmuOk = false;
 
-static bool pwrShortPress() {
-  if (!pmuOk) return false;
+struct PwrEvents { bool press, shortPress; };
+static PwrEvents pwrPoll() {
+  PwrEvents e{false, false};
+  if (!pmuOk) return e;
   pmu.getIrqStatus();
-  bool pressed = pmu.isPekeyShortPressIrq();
-  if (pressed) pmu.clearIrqStatus();
-  return pressed;
+  e.press = pmu.isPekeyPositiveIrq();
+  e.shortPress = pmu.isPekeyShortPressIrq();
+  if (e.press || e.shortPress || pmu.isPekeyNegativeIrq() || pmu.isPekeyLongPressIrq()) pmu.clearIrqStatus();
+  return e;
 }
 
 // ---------------------------------------------------------------- power / sleep
@@ -295,7 +313,7 @@ void setup() {
   if (pmuOk) {
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     pmu.clearIrqStatus();
-    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
 
   Serial.print("i2c devices:");
@@ -310,6 +328,7 @@ void setup() {
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
   bg = cv->getFramebuffer();
   petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+  petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
 
   touch.setPins(TP_RESET, TP_INT);
   if (!touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) Serial.println("touch init failed");
@@ -366,11 +385,17 @@ void loop() {
     lastStaticMs = 0;
   }
 
-  // PWR button: short press toggles screen sleep (a ~6 s hold still powers off via the PMIC).
-  static uint32_t lastPwrPollMs = 0;
-  if (now - lastPwrPollMs > 50) {
+  // PWR button: press while asleep wakes at once; a short press while awake sleeps.
+  // (A ~6 s hold still powers off via the PMIC.)
+  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0;
+  if (now - lastPwrPollMs > 40) {
     lastPwrPollMs = now;
-    if (pwrShortPress()) { if (power == SLEEP) wake(); else setPower(SLEEP); }
+    PwrEvents e = pwrPoll();
+    if (power == SLEEP) {
+      if (e.press || e.shortPress) { wake(); pwrWokeMs = now; lastStaticMs = 0; }
+    } else if (e.shortPress && now - pwrWokeMs > 1500) {
+      setPower(SLEEP);
+    }
   }
 
   // Idle dimming / screen off.
