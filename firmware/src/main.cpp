@@ -772,27 +772,28 @@ void loop() {
     dirty = true;
   }
 
-  // PWR button: asleep -> any press wakes. Awake -> single press sleeps (after a short wait),
-  // double press or long press opens settings. In settings a press goes back.
-  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrPendingMs = 0;
-  if (now - lastPwrPollMs > 40) {
+  // PWR button: single press sleeps at once; a second press within ~1 s (wakes the screen and)
+  // opens settings; holding opens settings too. Asleep -> any press wakes.
+  static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrSleptMs = 0;
+  if (now - lastPwrPollMs > 25) {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
-      if (e.any) { wake(); pwrWokeMs = now; dirty = true; pwrPendingMs = 0; }
-    } else if (e.longPress && now - pwrWokeMs > 1500) {
+      if (e.any && now - pwrSleptMs > 300) {
+        bool dbl = pwrSleptMs && now - pwrSleptMs < 1000;
+        wake(); pwrWokeMs = now; dirty = true;
+        if (dbl || e.longPress) { screen = SETTINGS; }
+      }
+    } else if (e.longPress && now - pwrWokeMs > 1000) {
       wake();
-      pwrPendingMs = 0;
       if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
       else { screen = SETTINGS; dirty = true; }
-    } else if (e.shortPress && now - pwrWokeMs > 1500) {
+    } else if (e.shortPress && now - pwrWokeMs > 1000) {
       wake();
-      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); pwrPendingMs = 0; }
-      else if (pwrPendingMs && now - pwrPendingMs < 700) { pwrPendingMs = 0; screen = SETTINGS; dirty = true; }
-      else pwrPendingMs = now;
+      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+      else { pwrSleptMs = now; setPower(SLEEP); }
     }
   }
-  if (pwrPendingMs && now - pwrPendingMs >= 700) { pwrPendingMs = 0; setPower(SLEEP); }
 
   // Battery / USB power (cheap I2C reads). Plugging in USB or starting to charge plays a short effect.
   static uint32_t lastBatMs = 0;
