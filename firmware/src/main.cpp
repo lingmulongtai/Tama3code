@@ -5,8 +5,6 @@
 #include <Wire.h>
 #include <esp_partition.h>
 
-#include <U8g2lib.h>
-
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
 #define XPOWERS_CHIP_AXP2101
@@ -77,14 +75,14 @@ static bool petInit() {
 
 // ---------------------------------------------------------------- shared data
 struct Item {
-  char name[16];
-  char label[12];
+  char name[12];
+  char label[20];
   float used;
   uint32_t resetIn;  // seconds, at receive time
   uint32_t rxMs;
 };
 struct Data {
-  Item items[8];
+  Item items[12];
   uint8_t n = 0;
   char activity[12] = "idle";
   bool ok = false;
@@ -102,7 +100,7 @@ static void applyJson(const char *json, uint8_t src) {
   strlcpy(d.activity, doc["activity"] | "idle", sizeof d.activity);
   for (JsonObject p : doc["providers"].as<JsonArray>()) {
     for (JsonObject w : p["windows"].as<JsonArray>()) {
-      if (d.n >= 8) break;
+      if (d.n >= 12) break;
       Item &it = d.items[d.n++];
       strlcpy(it.name, p["name"] | "?", sizeof it.name);
       strlcpy(it.label, w["label"] | "", sizeof it.label);
@@ -121,43 +119,42 @@ static void applyJson(const char *json, uint8_t src) {
 }
 
 // ---------------------------------------------------------------- static layer
-static uint16_t usageColor(float used) { return used < 60 ? C_GREEN : used < 85 ? C_YELLOW : C_RED; }
-static uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
+// Pixel-art look: the built-in 5x7 font scaled by whole numbers, blocky gauges on a 10 px grid.
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+static const uint16_t P_WHITE = RGB565(214, 220, 235), P_DIM = RGB565(112, 120, 140), P_TRACK = RGB565(26, 30, 42);
+static const uint16_t P_GREEN = RGB565(72, 168, 112), P_YELLOW = RGB565(212, 172, 78), P_RED = RGB565(206, 92, 88);
+static const uint16_t P_BLUE = RGB565(88, 150, 214);
 
-// Text with a u8g2 font; x is the anchor (align 0 left, 1 center, 2 right), y the baseline.
-static void txt(const char *s, int x, int y, const uint8_t *font, uint16_t color, int align = 1) {
-  int16_t x1, y1;
-  uint16_t tw, th;
-  cv->setFont(font);
+// The UI shows what is LEFT (100% -> 0%). Colour by remaining share.
+static uint16_t leftColor(float left) { return left > 40 ? P_GREEN : left > 15 ? P_YELLOW : P_RED; }
+static float leftOf(const Item &it) { return it.used < 0 ? -1 : (it.used > 100 ? 0 : 100 - it.used); }
+
+// Pixel text. (x, y) = top-left of the first glyph for align 0; centre / right edge for 1 / 2.
+static void pt(const char *s, int x, int y, int size, uint16_t color, int align = 1) {
+  int w = (int)strlen(s) * 6 * size - size;  // 5 px glyph + 1 px gap, minus trailing gap
+  int px = align == 1 ? x - w / 2 : align == 2 ? x - w : x;
+  cv->setFont((const GFXfont *)NULL);
+  cv->setTextSize(size);
   cv->setTextColor(color);
-  cv->getTextBounds(s, 0, 0, &x1, &y1, &tw, &th);
-  int px = align == 1 ? x - (int)tw / 2 : align == 2 ? x - (int)tw : x;
-  cv->setCursor(px - x1, y);
+  cv->setCursor(px, y);
   cv->print(s);
 }
 
-// Watch-dial gauge: 90 ticks starting at 12 o'clock, running clockwise.
-// Lit ticks take their colour from their position on the dial (green -> amber -> red).
-static const int DIAL_TICKS = 90;
+// Gauge ring made of 8 px blocks on a 10 px grid, lit clockwise from 12 o'clock.
 static void drawDial(float frac, bool show, int override = 0) {
-  const int r1 = 228, r2 = 212;
-  const float slot = 360.0f / DIAL_TICKS;
-  for (int y = CY - r1; y <= CY + r1; y++) {
-    if (y < 0 || y >= H) continue;
-    for (int x = CX - r1; x <= CX + r1; x++) {
-      if (x < 0 || x >= W) continue;
-      float dx = x - CX + 0.5f, dy = y - CY + 0.5f;
-      float d2 = dx * dx + dy * dy;
-      if (d2 > (float)r1 * r1 || d2 < (float)r2 * r2) continue;
-      float a = atan2f(dx, -dy) * 180.0f / PI;
-      if (a < 0) a += 360.0f;
-      float in = fmodf(a + slot * 0.3f, slot);       // tick is the first 60% of each slot
-      if (in > slot * 0.6f) continue;
-      int idx = (int)((a + slot * 0.3f) / slot) % DIAL_TICKS;
-      bool lit = show && (idx + 0.5f) / DIAL_TICKS <= frac;
-      uint16_t c = C_TRACK;
-      if (lit) c = override ? (uint16_t)override : usageColor((idx + 0.5f) * 100.0f / DIAL_TICKS);
-      bg[y * W + x] = c;
+  const int CELL = 10, ORG = (W - 46 * CELL) / 2;
+  for (int j = 0; j < 46; j++) {
+    for (int i = 0; i < 46; i++) {
+      int cx = ORG + i * CELL + CELL / 2, cy = ORG + j * CELL + CELL / 2;
+      float dx = cx - CX, dy = cy - CY;
+      float d = sqrtf(dx * dx + dy * dy);
+      if (d < 205 || d > 226) continue;
+      float a = atan2f(dx, -dy) * 0.5f / PI;
+      if (a < 0) a += 1.0f;
+      bool lit = show && a <= frac;
+      uint16_t c = P_TRACK;
+      if (lit) c = override ? (uint16_t)override : leftColor(frac * 100.0f);
+      cv->fillRect(cx - 4, cy - 4, 8, 8, c);
     }
   }
 }
@@ -172,91 +169,99 @@ static void remainOf(const Item &it, char *out, size_t n) {
   uint32_t el = (millis() - it.rxMs) / 1000;
   fmtRemain(it.resetIn > el ? it.resetIn - el : 0, out, n);
 }
-
 static void fullName(const Item &it, char *out, size_t n) {
   if (it.label[0]) snprintf(out, n, "%s %s", it.name, it.label);
   else snprintf(out, n, "%s", it.name);
 }
 
-static int page = 0;  // 0 = pet + dial, 1 = usage bars
+static int page = 0;  // 0 = pet + dial, 1.. = usage bar pages
 static int sel = 0;   // item shown on the home page
 static bool pttHeld = false;
 static void composePet();
 
-// Status line centred on `cy`: battery (icon + %) on the left, link state on the right.
-static void drawStatus(int cy) {
-  int bx = CX - 96;
-  uint16_t bc = batPct > 30 ? C_GREEN : batPct > 15 ? C_YELLOW : C_RED;
-  if (batCharging) bc = C_BLUE;
+// Chunky segmented bar: `segs` blocks, the first round(frac*segs) are lit.
+static void segBar(int x, int y, int segs, int sw, int gap, int h, float used, uint16_t color) {
+  int lit = used < 0 ? 0 : (int)(used * segs / 100.0f + 0.5f);
+  if (used > 0 && lit == 0) lit = 1;
+  for (int i = 0; i < segs; i++) cv->fillRect(x + i * (sw + gap), y, sw, h, i < lit ? color : P_TRACK);
+}
+
+// Pixel battery (4 blocks) + link square, centred on the row starting at `y`.
+static void drawStatus(int y) {
+  int bx = CX - 100;
   if (batPresent) {
-    cv->drawRoundRect(bx, cy - 6, 24, 12, 3, C_DIM);
-    cv->fillRect(bx + 24, cy - 3, 2, 6, C_DIM);
-    int w = (20 * batPct) / 100;
-    if (w > 0) cv->fillRoundRect(bx + 2, cy - 4, w, 8, 2, bc);
+    uint16_t bc = batCharging ? P_BLUE : batPct > 30 ? P_GREEN : batPct > 15 ? P_YELLOW : P_RED;
+    cv->fillRect(bx, y, 30, 14, P_DIM);
+    cv->fillRect(bx + 2, y + 2, 26, 10, P_TRACK);
+    cv->fillRect(bx + 30, y + 4, 3, 6, P_DIM);
+    int blocks = (batPct + 12) / 25;  // 0..4
+    for (int i = 0; i < blocks && i < 4; i++) cv->fillRect(bx + 4 + i * 6, y + 4, 5, 6, bc);
     char t[12];
-    snprintf(t, sizeof t, "%d%%%s", batPct, batCharging ? "+" : "");
-    txt(t, bx + 32, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+    snprintf(t, sizeof t, "%d%%", batPct);
+    pt(t, bx + 40, y, 2, batCharging ? P_BLUE : P_DIM, 0);
   } else {
-    txt(vbusIn ? "USB power" : "no battery", bx, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+    pt(vbusIn ? "USB PWR" : "NO BATT", bx, y, 2, P_DIM, 0);
   }
   bool ok = linkFresh();
-  const char *lbl = !ok ? "no link" : dataSrc == 1 ? "USB" : "Wi-Fi";
-  cv->fillCircle(CX + 30, cy, 4, ok ? C_GREEN : C_RED);
-  txt(lbl, CX + 40, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+  cv->fillRect(CX + 22, y + 3, 8, 8, ok ? P_GREEN : P_RED);
+  pt(!ok ? "no link" : dataSrc == 1 ? "USB" : "Wi-Fi", CX + 38, y, 2, P_DIM, 0);
 }
 
 static void drawHome(const Data &d) {
   if (d.n == 0) {
     drawDial(0, false);
-    txt(d.ok ? "no limits" : "waiting for bridge", CX, 58, u8g2_font_helvB14_tf, C_DIM);
-    drawStatus(437);
+    pt(d.ok ? "no limits" : "waiting for bridge", CX, 40, 2, P_DIM);
+    drawStatus(412);
     return;
   }
   sel %= d.n;
   const Item &a = d.items[sel];
   bool na = a.used < 0;
-  drawDial(na ? 0 : a.used / 100.0f, !na, pttHeld ? C_BLUE : 0);
+  float left = leftOf(a);
+  drawDial(na ? 0 : left / 100.0f, !na, pttHeld ? P_BLUE : 0);
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
   if (na) snprintf(pc, sizeof pc, "--");
-  else snprintf(pc, sizeof pc, "%d%%", (int)(a.used + 0.5f));
-  txt(nm, CX, 40, u8g2_font_helvB12_tf, C_DIM);
-  txt(pc, CX, 70, u8g2_font_helvB24_tf, na ? C_DIM : usageColor(a.used));
+  else snprintf(pc, sizeof pc, "%d%%", (int)(left + 0.5f));
+  pt(nm, CX, 32, 2, P_DIM);
+  pt(pc, CX, 50, 4, na ? P_DIM : leftColor(left));
   if (na) snprintf(bot, sizeof bot, "unavailable");
   else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "resets in %s", rem); }
-  txt(bot, CX, 407, u8g2_font_helvR12_tf, C_DIM);
+  pt(bot, CX, 392, 2, P_DIM);
+  drawStatus(412);
 
-  // page dots: which limit is shown
-  int n = d.n > 8 ? 8 : d.n, gap = 16, x0 = CX - (n - 1) * gap / 2;
-  for (int i = 0; i < n; i++) cv->fillCircle(x0 + i * gap, 420, i == sel ? 4 : 2, i == sel ? C_WHITE : C_TRACK);
-  drawStatus(437);
+  // pips: which limit is shown
+  int n = d.n > 8 ? 8 : d.n, gap = 12, x0 = CX - (n - 1) * gap / 2;
+  for (int i = 0; i < n; i++) cv->fillRect(x0 + i * gap - 3, 436, 6, 6, i == sel ? P_WHITE : P_TRACK);
 }
 
-static void drawBars(const Data &d) {
-  const int BX = 96, BW = 274, BH = 10;
-  drawStatus(50);
-  if (d.n == 0) { txt("no data", CX, CY, u8g2_font_helvB14_tf, C_DIM); return; }
-  for (int i = 0; i < d.n && i < 6; i++) {
-    const Item &it = d.items[i];
-    int y = 100 + i * 54;  // baseline of the first line
+static const int ROWS_PER_PAGE = 6;
+static int pageCount(int n) { return n <= 0 ? 1 : (n + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE; }
+
+static void drawBars(const Data &d, int usagePage) {
+  const int BX = 93, SEGS = 20, SW = 12, GAP = 2, BH = 14, BW = SEGS * (SW + GAP) - GAP;
+  drawStatus(34);
+  if (d.n == 0) { pt("no data", CX, CY - 7, 2, P_DIM); return; }
+  int first = usagePage * ROWS_PER_PAGE;
+  for (int r = 0; r < ROWS_PER_PAGE && first + r < d.n; r++) {
+    const Item &it = d.items[first + r];
+    int y = 76 + r * 54;
     bool na = it.used < 0;
-    char nm[40], pc[12], rem[16];
+    float left = leftOf(it);
+    char nm[40], pc[12], rem[24];
     fullName(it, nm, sizeof nm);
     if (na) snprintf(pc, sizeof pc, "--");
-    else snprintf(pc, sizeof pc, "%d%%", (int)(it.used + 0.5f));
-    txt(nm, BX, y, u8g2_font_helvB12_tf, C_WHITE, 0);
-    txt(pc, BX + BW, y, u8g2_font_helvB12_tf, na ? C_DIM : usageColor(it.used), 2);
-    cv->fillRoundRect(BX, y + 8, BW, BH, BH / 2, C_TRACK);
-    if (!na) {
-      int w = (int)(BW * (it.used > 100 ? 100 : it.used) / 100.0f);
-      if (w < BH && it.used > 0) w = BH;
-      if (w > 0) cv->fillRoundRect(BX, y + 8, w, BH, BH / 2, usageColor(it.used));
-    }
+    else snprintf(pc, sizeof pc, "%d%%", (int)(left + 0.5f));
+    pt(nm, BX, y, 2, P_WHITE, 0);
+    pt(pc, BX + BW, y, 2, na ? P_DIM : leftColor(left), 2);
+    segBar(BX, y + 18, SEGS, SW, GAP, BH, left, leftColor(left));
     if (na) snprintf(rem, sizeof rem, "unavailable");
     else { char t[16]; remainOf(it, t, sizeof t); snprintf(rem, sizeof rem, "resets %s", t); }
-    txt(rem, BX + BW, y + 30, u8g2_font_helvR10_tf, C_DIM, 2);
+    pt(rem, BX + BW, y + 36, 2, P_DIM, 2);
   }
+  int pages = pageCount(d.n), gap = 12, x0 = CX - (pages - 1) * gap / 2;
+  if (pages > 1) for (int i = 0; i < pages; i++) cv->fillRect(x0 + i * gap - 3, 436, 6, 6, i == usagePage ? P_WHITE : P_TRACK);
 }
 
 static void drawStatic() {
@@ -267,7 +272,7 @@ static void drawStatic() {
 
   cv->fillScreen(C_BLACK);
   if (page == 0) drawHome(d);
-  else drawBars(d);
+  else drawBars(d, page - 1);
 
   // Flush the layer and the current pet frame together so the pet never blinks out.
   bool withPet = pet.ok && page == 0;
@@ -387,7 +392,7 @@ enum Power { AWAKE, DIMMED, SLEEP };
 static Power power = AWAKE;
 static uint32_t lastActiveMs = 0;
 static const uint32_t DIM_AFTER_MS = 30000, OFF_AFTER_MS = 60000;
-static const uint8_t BRIGHT = 160, BRIGHT_DIM = 20;
+static const uint8_t BRIGHT = 130, BRIGHT_DIM = 20;
 
 static void setPower(Power p) {
   if (p == power) return;
@@ -455,7 +460,7 @@ void setup() {
   Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
   if (!pet.ok) {
     cv->fillScreen(C_BLACK);
-    txt("pet.bin not flashed", CX, CY, u8g2_font_helvB14_tf, C_YELLOW);
+    pt("pet.bin not flashed", CX, CY - 7, 2, P_YELLOW);
     cv->flush();
   }
   lastActiveMs = millis();
@@ -512,7 +517,11 @@ void loop() {
   if (!boot && bootDown) {
     bootDown = false;
     if (pttHeld) { pttHeld = false; Serial.println("ptt: end"); }
-    else { wake(); page = !page; }
+    else {
+      bool wasAwake = (power == AWAKE);
+      wake();
+      if (wasAwake) { Data tmp; portENTER_CRITICAL(&dataMux); tmp.n = data.n; portEXIT_CRITICAL(&dataMux); page = (page + 1) % (1 + pageCount(tmp.n)); }
+    }
     lastStaticMs = 0;
   }
 
@@ -542,8 +551,8 @@ void loop() {
   if (key != statusKey) { statusKey = key; lastStaticMs = 0; }
 
   // Idle dimming / screen off.
-  if (power == AWAKE && now - lastActiveMs > DIM_AFTER_MS) setPower(DIMMED);
-  if (power == DIMMED && now - lastActiveMs > OFF_AFTER_MS) setPower(SLEEP);
+  if (power == AWAKE && (int32_t)(now - lastActiveMs) > (int32_t)DIM_AFTER_MS) setPower(DIMMED);
+  if (power == DIMMED && (int32_t)(now - lastActiveMs) > (int32_t)OFF_AFTER_MS) setPower(SLEEP);
 
   // Data / activity changes.
   char act[12];
