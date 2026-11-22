@@ -39,8 +39,9 @@ sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
 ## Controls
 - Touch: wake; pet = jump; the info lines at the bottom (reset time / battery / link) = next limit;
   elsewhere the pet looks where you touch.
-- Swipe in from an edge: top = settings, right = chats, left = open pull requests. The opposite edge
-  (or a BOOT press) goes back. Lists scroll with a vertical drag.
+- Pull a page in from an edge (it follows the finger; let go past a third, or flick, to switch):
+  top = settings, right = chats, left = open pull requests, bottom = usage bars. Pull from the
+  opposite edge (or press BOOT) to go back. Lists scroll with a vertical drag.
 - Chats: tap one to read its latest messages; hold BOOT there to talk to that chat.
 - BOOT short press: usage bars / next page / back. BOOT hold: voice input (approve with SEND, or
   QUEUE / STEER when the chat is busy). PWR once: screen off / on. PWR hold (~1 s): settings.
