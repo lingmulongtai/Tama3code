@@ -1,0 +1,69 @@
+// T3 Code -> ESP32 bridge: subscribes to T3 server config, serves compact usage JSON.
+import fs from 'node:fs';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+
+const T3 = process.env.T3_URL || 'http://127.0.0.1:3773';
+const PORT = Number(process.env.PORT || 8787);
+const KEYFILE = new URL('.bridge-key', import.meta.url);
+let key = process.env.BRIDGE_KEY;
+if (!key) { try { key = fs.readFileSync(KEYFILE, 'utf8').trim(); } catch { key = crypto.randomBytes(12).toString('hex'); fs.writeFileSync(KEYFILE, key, { mode: 0o600 }); } }
+const token = () => JSON.parse(fs.readFileSync(new URL('.token.json', import.meta.url), 'utf8')).access_token;
+
+let state = { ok: false, updatedAt: 0, providers: [] };
+
+const compact = (config) => ({
+  ok: true,
+  updatedAt: Date.now(),
+  serverTime: config.serverTime,
+  providers: (config.providers || [])
+    .filter((p) => p.enabled && p.usageLimits?.windows?.length)
+    .map((p) => ({
+      id: p.instanceId, name: p.displayName, status: p.status,
+      windows: p.usageLimits.windows.map((w) => ({
+        kind: w.kind, label: w.label, used: w.usedPercent, resetsAt: w.resetsAt, mins: w.windowDurationMins,
+        resetIn: Math.max(0, Math.floor((Date.parse(w.resetsAt) - Date.now()) / 1000)),
+      })),
+    })),
+});
+
+async function connect() {
+  const r = await fetch(`${T3}/api/auth/websocket-ticket/rpc`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
+  if (!r.ok) throw new Error(`ticket ${r.status}`);
+  const { ticket } = await r.json();
+  const ws = new WebSocket(`${T3.replace('http', 'ws')}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws error')); });
+  ws.send(JSON.stringify({ _tag: 'Request', id: '1', tag: 'subscribeServerConfig', payload: {}, headers: [] }));
+  let cfg = null;
+  ws.onmessage = (e) => {
+    const m = JSON.parse(String(e.data));
+    if (m._tag === 'Ping') { ws.send(JSON.stringify({ _tag: 'Pong' })); return; }
+    if (m._tag !== 'Chunk') return;
+    for (const v of m.values) {
+      if (v.type === 'snapshot') cfg = v.config;
+      else if (cfg && v.type === 'providerStatuses' && v.payload?.providers) cfg.providers = v.payload.providers;
+      else if (cfg && v.payload?.providers) cfg.providers = v.payload.providers;
+      if (cfg) state = compact(cfg);
+    }
+  };
+  await new Promise((res) => { ws.onclose = res; });
+}
+
+(async () => { for (;;) { try { await connect(); } catch (e) { console.error('t3:', e.message); } state.ok = false; await new Promise((r) => setTimeout(r, 5000)); } })();
+
+http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  if (u.pathname !== '/state' || u.searchParams.get('key') !== key) { res.writeHead(404).end(); return; }
+  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state));
+}).listen(PORT, '0.0.0.0', () => console.log(`bridge on :${PORT} (key in .bridge-key)`));
+
+// Dev mode: `node bridge.mjs --serial /dev/cu.usbmodemXXXX` pushes one JSON line every 3s over USB.
+const si = process.argv.indexOf('--serial');
+if (si > 0) {
+  const dev = process.argv[si + 1];
+  execFileSync('stty', ['-f', dev, '115200', 'raw', '-echo', '-hupcl']);
+  const out = fs.openSync(dev, 'w');
+  setInterval(() => { try { fs.writeSync(out, JSON.stringify(state) + '\n'); } catch (e) { console.error('serial:', e.message); } }, 3000);
+  console.log(`serial -> ${dev}`);
+}
