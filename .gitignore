@@ -10,3 +10,4 @@ firmware/data/
 .DS_Store
 assets/pet-src/
 bridge/.voice-target
+bridge/voice.log

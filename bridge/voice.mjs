@@ -2,7 +2,11 @@
 // confirmation) a message in the most recently used T3 thread.
 import crypto from 'node:crypto';
 
+import fs from 'node:fs';
+
 export function createVoice({ t3, token, getTarget, onChange }) {
+  const LOG = new URL('./voice.log', import.meta.url);
+  const log = (m) => { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
   let seq = 0;
   let pending = null; // { id, text, target }
   let state = { id: 0, st: 'idle', text: '', to: '', err: '' };
@@ -82,26 +86,38 @@ export function createVoice({ t3, token, getTarget, onChange }) {
       if (process.env.VOICE_DEBUG_DIR) (await import('node:fs')).writeFileSync(`${process.env.VOICE_DEBUG_DIR}/voice-${id}.pcm`, pcm16);
       pending = null;
       const target = getTarget();
+      log(`audio ${pcm16.length} bytes (${(pcm16.length / 32000).toFixed(1)} s) -> ${target?.title || 'no target'}`);
       set({ id, st: 'transcribing', text: '', to: target?.title || '', err: '' });
       try {
         if (pcm16.length < 6400) throw new Error('too short');
+        const t0 = Date.now();
         const text = await transcribe(pcm16);
+        log(`transcribed in ${Date.now() - t0} ms: ${text.slice(0, 80)}`);
         if (!text) throw new Error('nothing heard');
         if (!target) throw new Error('no target thread');
         pending = { id, text, target };
         return set({ id, st: 'text', text });
       } catch (e) {
+        log(`error: ${e.message || e}`);
         return set({ id, st: 'error', err: String(e.message || e).slice(0, 60) });
       }
+    },
+
+    // Used by the transport when an upload breaks.
+    fail(msg) {
+      log(`fail: ${msg}`);
+      return set({ id: ++seq, st: 'error', text: '', err: msg });
     },
 
     async confirm(id) {
       if (!pending || pending.id !== id) return state;
       const p = pending;
       pending = null;
+      log(`confirm -> ${p.target.title}`);
       set({ st: 'sending' });
       try {
         await dispatch(p.target.id, p.text, ['preparing', 'queued', 'starting', 'running', 'waiting'].includes(p.target.status));
+        log('sent');
         return set({ st: 'sent' });
       } catch (e) {
         return set({ st: 'error', err: String(e.message || e).slice(0, 60) });

@@ -865,9 +865,21 @@ static void voiceUploadTask(void *) {
   String url;
   if (useSerial()) {
     Serial.printf("@@VOICE %u\n", (unsigned)bytes);
-    for (size_t o = 0; o < bytes; o += 4096) {
-      Serial.write(d + o, min((size_t)4096, bytes - o));
-      vTaskDelay(1);
+    // HWCDC::write may accept fewer bytes than asked (or none) when the host is slow. A dropped byte
+    // would leave the bridge waiting for a frame that never completes, so retry until all is sent.
+    size_t o = 0;
+    int stalls = 0;
+    while (o < bytes) {
+      size_t n = min((size_t)2048, bytes - o);
+      size_t w = Serial.write(d + o, n);
+      if (w == 0) {
+        if (++stalls > 1500) { snprintf(vUpErr, sizeof vUpErr, "upload stalled"); vUpFailed = true; break; }
+        vTaskDelay(2);
+        continue;
+      }
+      stalls = 0;
+      o += w;
+      if (w < n) vTaskDelay(1);
     }
   } else if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
     HTTPClient http;
@@ -1311,7 +1323,7 @@ void loop() {
     if (needWrap) wrapVoiceText();  // measuring glyphs is slow: never inside the critical section
     if (vs == V_NONE) goHome();
     if (vUpFailed && vs == V_UP) { vUpFailed = false; strlcpy(vErr, vUpErr, sizeof vErr); vs = V_ERR; vsMs = now; }
-    if (vs == V_UP && now - vsMs > 25000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
+    if (vs == V_UP && now - vsMs > 60000) { strlcpy(vErr, "timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_SENDING && now - vsMs > 15000) { strlcpy(vErr, "send timed out", sizeof vErr); vs = V_ERR; vsMs = now; }
     if (vs == V_TEXT && cfg.voiceAuto && now - vsMs >= VOICE_CONFIRM_MS) { voiceCtl("SEND", vId); vs = V_SENDING; vsMs = now; }
     if (vs == V_DONE && now - vsMs > 2500) { vs = V_NONE; goHome(); }

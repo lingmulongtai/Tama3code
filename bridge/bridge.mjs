@@ -151,15 +151,22 @@ if (si > 0) {
   let rbuf = Buffer.alloc(0);
   const drop = () => { if (fd !== null) { try { fs.closeSync(fd); } catch {} fd = null; rbuf = Buffer.alloc(0); } };
   // Device -> bridge frames: "@@VOICE <bytes>\n" + PCM, "@@SEND <id>\n", "@@CANCEL <id>\n"; other lines are logs.
+  let lastRx = Date.now();
+  let waitingFrame = false;
   const onData = async (chunk) => {
+    lastRx = Date.now();
+    if (process.env.BRIDGE_DEBUG) console.log(`serial rx ${chunk.length} bytes`);
     rbuf = Buffer.concat([rbuf, chunk]);
     for (;;) {
       const nl = rbuf.indexOf(10);
       if (nl < 0) { if (rbuf.length > 65536) rbuf = Buffer.alloc(0); return; }
+      waitingFrame = false;
       const line = rbuf.subarray(0, nl).toString('latin1');
       if (line.startsWith('@@VOICE ')) {
         const n = Number(line.slice(8));
-        if (rbuf.length < nl + 1 + n) return; // wait for the rest of the audio
+        if (process.env.BRIDGE_DEBUG) console.log(`${Date.now()} voice frame header: ${n} bytes, have ${rbuf.length - nl - 1}`);
+        if (rbuf.length < nl + 1 + n) { waitingFrame = true; return; } // wait for the rest of the audio
+        waitingFrame = false;
         const pcm = Buffer.from(rbuf.subarray(nl + 1, nl + 1 + n));
         rbuf = rbuf.subarray(nl + 1 + n);
         voice.handleAudio(pcm);
@@ -182,6 +189,14 @@ if (si > 0) {
     } catch { drop(); }
   };
   pushSerial = () => { if (fd === null || process.env.BRIDGE_NO_PUSH) return; try { fs.writeSync(fd, JSON.stringify(slim(state)) + '\n'); } catch { drop(); } };
+  // A voice frame that stops arriving (dropped bytes) must not swallow the frames that follow it.
+  setInterval(() => {
+    if (waitingFrame && Date.now() - lastRx > 2500) {
+      waitingFrame = false;
+      rbuf = Buffer.alloc(0);
+      voice.fail('upload incomplete, try again');
+    }
+  }, 500);
   open();
   // The board re-enumerates when it resets or is re-flashed; keep retrying instead of exiting.
   setInterval(() => (fd === null ? open() : pushSerial()), 3000);
