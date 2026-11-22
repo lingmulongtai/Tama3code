@@ -5,7 +5,7 @@ An animated Codex pet lives in the middle; rings around it show your AI usage li
 (Codex / Claude) pulled from a local T3 Code server.
 
 ```
-T3 Code  <--ws-->  bridge (Mac, Node)  --USB serial / Wi-Fi-->  ESP32-S3 round display
+T3 Code  <--ws-->  bridge (Node)  --USB serial / Wi-Fi-->  ESP32-S3 round display
 ```
 
 ## Parts
@@ -23,11 +23,15 @@ tools/flash_pet.sh                                 # flash pet.bin to the `pet` 
 node bridge/bridge.mjs --serial /dev/cu.usbmodemXXXX   # dev: feed over USB
 ```
 
-Bridge pairing: create a pairing token in T3 Code, exchange it at `/oauth/token`
-(scope `orchestration:read`) and save the result to `bridge/.token.json` (gitignored).
+Bridge pairing: `node bridge/pair.mjs` mints a pairing token with the local `t3` CLI and
+saves a 30-day access token (`orchestration:read` + `operate`) to `bridge/.token.json`
+(gitignored). A running bridge renews it on its own a week before it expires.
+
+The bridge has no npm dependencies (Node 22+). On an always-on machine (macOS, Linux or
+Windows) run `node bridge/bridge.mjs` without `--serial` and point the device at it over Wi-Fi.
 
 ## Wi-Fi
-Press PWR twice -> Settings -> Wi-Fi setup. The device opens a temporary Wi-Fi network
+Hold PWR -> Settings -> Wi-Fi setup. The device opens a temporary Wi-Fi network
 (name and password are shown on screen); join it from a phone, open 192.168.4.1 and fill in
 your Wi-Fi and the bridge URL (the bridge prints `device URL: ...` on start). Settings also has
 sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
