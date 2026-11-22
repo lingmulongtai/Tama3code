@@ -1,4 +1,4 @@
-// petorb: Codex-pet desk companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
+// tamacode: Codex-pet desk companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
 // Shows AI usage limits (fed by the Mac-side bridge) as rings around an animated pet.
 #include <Arduino.h>
 #include <ArduinoJson.h>

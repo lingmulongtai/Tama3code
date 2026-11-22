@@ -1,4 +1,4 @@
-# petorb
+# tamacode
 
 A desk companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75 (466x466 round AMOLED).
 An animated Codex pet lives in the middle; rings around it show your AI usage limits
