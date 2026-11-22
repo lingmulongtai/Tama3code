@@ -2,6 +2,7 @@
 // approval) a message in the chosen T3 chat, or a brand-new chat without a project.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRpc } from './t3rpc.mjs';
 
 const RUNNING = ['preparing', 'queued', 'starting', 'running', 'waiting'];
 export const isRunning = (t) => !!t && RUNNING.includes(t.status);
@@ -47,31 +48,7 @@ export function createVoice({ t3, token, getTarget, getTemplate, onChange, onCre
     return (j.text || '').trim();
   }
 
-  // One request over the orchestration WebSocket; resolves with the value or throws.
-  async function rpc(tag, payload) {
-    const r = await fetch(`${t3}/api/auth/websocket-ticket/rpc`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
-    if (!r.ok) throw new Error(`ticket ${r.status}`);
-    const { ticket } = await r.json();
-    const ws = new WebSocket(`${t3.replace('http', 'ws')}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
-    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws error')); });
-    try {
-      const out = await new Promise((res, rej) => {
-        const timer = setTimeout(() => rej(new Error(`${tag} timeout`)), 15000);
-        ws.onmessage = (e) => {
-          const m = JSON.parse(String(e.data));
-          if (m._tag === 'Exit' && m.requestId === '9') { clearTimeout(timer); res(m); }
-        };
-        ws.send(JSON.stringify({ _tag: 'Request', id: '9', tag, payload, headers: [] }));
-      });
-      if (out.exit?._tag !== 'Success') {
-        log(`${tag} failed: ${JSON.stringify(out).slice(0, 400)}`);
-        throw new Error('T3 rejected the request');
-      }
-      return out.exit.value;
-    } finally {
-      ws.close();
-    }
-  }
+  const rpc = createRpc(t3, token, log);
 
   // mode: 'steer' (redirect the running turn), 'queue' (run after it), anything else = start now.
   async function sendToThread(target, text, mode) {
@@ -108,11 +85,11 @@ export function createVoice({ t3, token, getTarget, getTemplate, onChange, onCre
     get state() { return state; },
     log,
 
-    async handleAudio(pcm16) {
+    // `target` is set when the recording was made from a chat's detail view; otherwise the chosen chat.
+    async handleAudio(pcm16, target = getTarget()) {
       const id = ++seq;
       if (process.env.VOICE_DEBUG_DIR) fs.writeFileSync(`${process.env.VOICE_DEBUG_DIR}/voice-${id}.pcm`, pcm16);
       pending = null;
-      const target = getTarget();
       log(`audio ${pcm16.length} bytes (${(pcm16.length / 32000).toFixed(1)} s) -> ${target?.title || 'no target'}`);
       set({ id, st: 'transcribing', text: '', err: '', ...describe(target) });
       try {
