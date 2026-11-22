@@ -5,6 +5,8 @@
 #include <Wire.h>
 #include <esp_partition.h>
 
+#include <U8g2lib.h>
+
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
 #define XPOWERS_CHIP_AXP2101
@@ -32,6 +34,15 @@ static uint16_t *petRect, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
 static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLUE = 0x041F;
+
+// ---------------------------------------------------------------- battery + link status
+static volatile uint32_t lastDataMs = 0;
+static volatile uint8_t dataSrc = 0;  // 1 = USB serial, 2 = Wi-Fi
+static bool batPresent = false, batCharging = false, vbusIn = false;
+static int batPct = 0;
+static uint32_t statusKey = 0;  // changes when something shown in the status line changes
+
+static bool linkFresh() { return lastDataMs && millis() - lastDataMs < 15000; }
 
 // ---------------------------------------------------------------- pet blob
 enum PetState : uint8_t { IDLE, RUN_R, RUN_L, WAVE, JUMP, FAILED, WAITING, RUNNING, REVIEW, LOOK_R, LOOK_L, N_STATES };
@@ -82,7 +93,7 @@ static Data data;
 static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t dataVersion = 0;
 
-static void applyJson(const char *json) {
+static void applyJson(const char *json, uint8_t src) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, json);
   if (err) { Serial.printf("json error: %s\n", err.c_str()); return; }
@@ -101,6 +112,8 @@ static void applyJson(const char *json) {
     }
   }
   Serial.printf("data: ok=%d n=%u act=%s\n", d.ok, d.n, d.activity);
+  lastDataMs = millis();
+  dataSrc = src;
   portENTER_CRITICAL(&dataMux);
   data = d;
   dataVersion++;
@@ -109,9 +122,26 @@ static void applyJson(const char *json) {
 
 // ---------------------------------------------------------------- static layer
 static uint16_t usageColor(float used) { return used < 60 ? C_GREEN : used < 85 ? C_YELLOW : C_RED; }
+static uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
 
-static void drawRing(int r1, int r2, float frac, uint16_t color, bool show) {
-  // Rings start at 12 o'clock and run clockwise. Drawn straight into the framebuffer.
+// Text with a u8g2 font; x is the anchor (align 0 left, 1 center, 2 right), y the baseline.
+static void txt(const char *s, int x, int y, const uint8_t *font, uint16_t color, int align = 1) {
+  int16_t x1, y1;
+  uint16_t tw, th;
+  cv->setFont(font);
+  cv->setTextColor(color);
+  cv->getTextBounds(s, 0, 0, &x1, &y1, &tw, &th);
+  int px = align == 1 ? x - (int)tw / 2 : align == 2 ? x - (int)tw : x;
+  cv->setCursor(px - x1, y);
+  cv->print(s);
+}
+
+// Watch-dial gauge: 90 ticks starting at 12 o'clock, running clockwise.
+// Lit ticks take their colour from their position on the dial (green -> amber -> red).
+static const int DIAL_TICKS = 90;
+static void drawDial(float frac, bool show, int override = 0) {
+  const int r1 = 228, r2 = 212;
+  const float slot = 360.0f / DIAL_TICKS;
   for (int y = CY - r1; y <= CY + r1; y++) {
     if (y < 0 || y >= H) continue;
     for (int x = CX - r1; x <= CX + r1; x++) {
@@ -119,21 +149,17 @@ static void drawRing(int r1, int r2, float frac, uint16_t color, bool show) {
       float dx = x - CX + 0.5f, dy = y - CY + 0.5f;
       float d2 = dx * dx + dy * dy;
       if (d2 > (float)r1 * r1 || d2 < (float)r2 * r2) continue;
-      float a = atan2f(dx, -dy);
-      if (a < 0) a += TWO_PI;
-      bg[y * W + x] = (show && a / TWO_PI <= frac) ? color : C_TRACK;
+      float a = atan2f(dx, -dy) * 180.0f / PI;
+      if (a < 0) a += 360.0f;
+      float in = fmodf(a + slot * 0.3f, slot);       // tick is the first 60% of each slot
+      if (in > slot * 0.6f) continue;
+      int idx = (int)((a + slot * 0.3f) / slot) % DIAL_TICKS;
+      bool lit = show && (idx + 0.5f) / DIAL_TICKS <= frac;
+      uint16_t c = C_TRACK;
+      if (lit) c = override ? (uint16_t)override : usageColor((idx + 0.5f) * 100.0f / DIAL_TICKS);
+      bg[y * W + x] = c;
     }
   }
-}
-
-static void centerText(const char *s, int y, uint8_t size, uint16_t color) {
-  int16_t x1, y1;
-  uint16_t tw, th;
-  cv->setTextSize(size);
-  cv->getTextBounds(s, 0, 0, &x1, &y1, &tw, &th);
-  cv->setTextColor(color);
-  cv->setCursor(CX - (int)tw / 2 - x1, y);
-  cv->print(s);
 }
 
 static void fmtRemain(uint32_t sec, char *out, size_t n) {
@@ -142,11 +168,96 @@ static void fmtRemain(uint32_t sec, char *out, size_t n) {
   else if (h) snprintf(out, n, "%uh %um", (unsigned)h, (unsigned)m);
   else snprintf(out, n, "%um", (unsigned)m);
 }
+static void remainOf(const Item &it, char *out, size_t n) {
+  uint32_t el = (millis() - it.rxMs) / 1000;
+  fmtRemain(it.resetIn > el ? it.resetIn - el : 0, out, n);
+}
 
-static void composePet();
-static int page = 0;       // 0 = pet + rings, 1 = list
-static int sel = 0;        // item shown in the text / outer ring
+static void fullName(const Item &it, char *out, size_t n) {
+  if (it.label[0]) snprintf(out, n, "%s %s", it.name, it.label);
+  else snprintf(out, n, "%s", it.name);
+}
+
+static int page = 0;  // 0 = pet + dial, 1 = usage bars
+static int sel = 0;   // item shown on the home page
 static bool pttHeld = false;
+static void composePet();
+
+// Status line centred on `cy`: battery (icon + %) on the left, link state on the right.
+static void drawStatus(int cy) {
+  int bx = CX - 96;
+  uint16_t bc = batPct > 30 ? C_GREEN : batPct > 15 ? C_YELLOW : C_RED;
+  if (batCharging) bc = C_BLUE;
+  if (batPresent) {
+    cv->drawRoundRect(bx, cy - 6, 24, 12, 3, C_DIM);
+    cv->fillRect(bx + 24, cy - 3, 2, 6, C_DIM);
+    int w = (20 * batPct) / 100;
+    if (w > 0) cv->fillRoundRect(bx + 2, cy - 4, w, 8, 2, bc);
+    char t[12];
+    snprintf(t, sizeof t, "%d%%%s", batPct, batCharging ? "+" : "");
+    txt(t, bx + 32, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+  } else {
+    txt(vbusIn ? "USB power" : "no battery", bx, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+  }
+  bool ok = linkFresh();
+  const char *lbl = !ok ? "no link" : dataSrc == 1 ? "USB" : "Wi-Fi";
+  cv->fillCircle(CX + 30, cy, 4, ok ? C_GREEN : C_RED);
+  txt(lbl, CX + 40, cy + 5, u8g2_font_helvR10_tf, C_DIM, 0);
+}
+
+static void drawHome(const Data &d) {
+  if (d.n == 0) {
+    drawDial(0, false);
+    txt(d.ok ? "no limits" : "waiting for bridge", CX, 58, u8g2_font_helvB14_tf, C_DIM);
+    drawStatus(437);
+    return;
+  }
+  sel %= d.n;
+  const Item &a = d.items[sel];
+  bool na = a.used < 0;
+  drawDial(na ? 0 : a.used / 100.0f, !na, pttHeld ? C_BLUE : 0);
+
+  char nm[40], pc[12], rem[16], bot[32];
+  fullName(a, nm, sizeof nm);
+  if (na) snprintf(pc, sizeof pc, "--");
+  else snprintf(pc, sizeof pc, "%d%%", (int)(a.used + 0.5f));
+  txt(nm, CX, 40, u8g2_font_helvB12_tf, C_DIM);
+  txt(pc, CX, 70, u8g2_font_helvB24_tf, na ? C_DIM : usageColor(a.used));
+  if (na) snprintf(bot, sizeof bot, "unavailable");
+  else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "resets in %s", rem); }
+  txt(bot, CX, 407, u8g2_font_helvR12_tf, C_DIM);
+
+  // page dots: which limit is shown
+  int n = d.n > 8 ? 8 : d.n, gap = 16, x0 = CX - (n - 1) * gap / 2;
+  for (int i = 0; i < n; i++) cv->fillCircle(x0 + i * gap, 420, i == sel ? 4 : 2, i == sel ? C_WHITE : C_TRACK);
+  drawStatus(437);
+}
+
+static void drawBars(const Data &d) {
+  const int BX = 96, BW = 274, BH = 10;
+  drawStatus(50);
+  if (d.n == 0) { txt("no data", CX, CY, u8g2_font_helvB14_tf, C_DIM); return; }
+  for (int i = 0; i < d.n && i < 6; i++) {
+    const Item &it = d.items[i];
+    int y = 100 + i * 54;  // baseline of the first line
+    bool na = it.used < 0;
+    char nm[40], pc[12], rem[16];
+    fullName(it, nm, sizeof nm);
+    if (na) snprintf(pc, sizeof pc, "--");
+    else snprintf(pc, sizeof pc, "%d%%", (int)(it.used + 0.5f));
+    txt(nm, BX, y, u8g2_font_helvB12_tf, C_WHITE, 0);
+    txt(pc, BX + BW, y, u8g2_font_helvB12_tf, na ? C_DIM : usageColor(it.used), 2);
+    cv->fillRoundRect(BX, y + 8, BW, BH, BH / 2, C_TRACK);
+    if (!na) {
+      int w = (int)(BW * (it.used > 100 ? 100 : it.used) / 100.0f);
+      if (w < BH && it.used > 0) w = BH;
+      if (w > 0) cv->fillRoundRect(BX, y + 8, w, BH, BH / 2, usageColor(it.used));
+    }
+    if (na) snprintf(rem, sizeof rem, "unavailable");
+    else { char t[16]; remainOf(it, t, sizeof t); snprintf(rem, sizeof rem, "resets %s", t); }
+    txt(rem, BX + BW, y + 30, u8g2_font_helvR10_tf, C_DIM, 2);
+  }
+}
 
 static void drawStatic() {
   Data d;
@@ -155,36 +266,10 @@ static void drawStatic() {
   portEXIT_CRITICAL(&dataMux);
 
   cv->fillScreen(C_BLACK);
-  if (page == 0) {
-    if (d.n == 0) {
-      drawRing(228, 212, 0, C_TRACK, false);
-      centerText(d.ok ? "no limits" : "waiting for bridge", 40, 2, C_DIM);
-    } else {
-      sel %= d.n;
-      const Item &a = d.items[sel];
-      const Item &b = d.items[(sel + 1) % d.n];
-      drawRing(228, 212, a.used / 100.0f, usageColor(a.used), true);
-      if (d.n > 1) drawRing(208, 194, b.used / 100.0f, usageColor(b.used), true);
-      char top[40], bot[40], rem[16];
-      snprintf(top, sizeof top, "%s %s %d%%", a.name, a.label, (int)(a.used + 0.5f));
-      uint32_t el = (millis() - a.rxMs) / 1000;
-      fmtRemain(a.resetIn > el ? a.resetIn - el : 0, rem, sizeof rem);
-      snprintf(bot, sizeof bot, "resets in %s", rem);
-      centerText(top, 40, 2, C_WHITE);
-      centerText(bot, H - 62, 2, C_DIM);
-    }
-  } else {
-    centerText("usage", 50, 3, C_WHITE);
-    for (int i = 0; i < d.n && i < 6; i++) {
-      char line[48], rem[16];
-      uint32_t el = (millis() - d.items[i].rxMs) / 1000;
-      fmtRemain(d.items[i].resetIn > el ? d.items[i].resetIn - el : 0, rem, sizeof rem);
-      snprintf(line, sizeof line, "%s %s %d%% %s", d.items[i].name, d.items[i].label, (int)(d.items[i].used + 0.5f), rem);
-      centerText(line, 110 + i * 40, 2, usageColor(d.items[i].used));
-    }
-  }
-  if (pttHeld) drawRing(232, 226, 1.0f, C_BLUE, true);
-  // Flush rings and the current pet frame together so the pet never blinks out.
+  if (page == 0) drawHome(d);
+  else drawBars(d);
+
+  // Flush the layer and the current pet frame together so the pet never blinks out.
   bool withPet = pet.ok && page == 0;
   if (withPet) {
     composePet();
@@ -281,14 +366,19 @@ static TouchDrvCST92xx touch;
 static XPowersPMU pmu;
 static bool pmuOk = false;
 
-struct PwrEvents { bool press, shortPress; };
+struct PwrEvents { bool any, shortPress; };
 static PwrEvents pwrPoll() {
   PwrEvents e{false, false};
   if (!pmuOk) return e;
   pmu.getIrqStatus();
-  e.press = pmu.isPekeyPositiveIrq();
+  bool pos = pmu.isPekeyPositiveIrq(), neg = pmu.isPekeyNegativeIrq();
+  bool lng = pmu.isPekeyLongPressIrq();
   e.shortPress = pmu.isPekeyShortPressIrq();
-  if (e.press || e.shortPress || pmu.isPekeyNegativeIrq() || pmu.isPekeyLongPressIrq()) pmu.clearIrqStatus();
+  e.any = pos || neg || lng || e.shortPress;
+  if (e.any) {
+    Serial.printf("pwr irq: pos=%d neg=%d short=%d long=%d\n", pos, neg, e.shortPress, lng);
+    pmu.clearIrqStatus();
+  }
   return e;
 }
 
@@ -318,7 +408,7 @@ static void wifiTask(void *) {
     if (WiFi.status() == WL_CONNECTED) {
       HTTPClient http;
       http.setTimeout(5000);
-      if (http.begin(BRIDGE_URL) && http.GET() == 200) applyJson(http.getString().c_str());
+      if (http.begin(BRIDGE_URL) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
       http.end();
     }
     vTaskDelay(pdMS_TO_TICKS(10000));
@@ -336,8 +426,10 @@ void setup() {
   pmuOk = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (pmuOk) {
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.enableBattVoltageMeasure();
+    pmu.enableVbusVoltageMeasure();
     pmu.clearIrqStatus();
-    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
 
   Serial.print("i2c devices:");
@@ -363,7 +455,7 @@ void setup() {
   Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
   if (!pet.ok) {
     cv->fillScreen(C_BLACK);
-    centerText("pet.bin not flashed", CY, 2, C_YELLOW);
+    txt("pet.bin not flashed", CX, CY, u8g2_font_helvB14_tf, C_YELLOW);
     cv->flush();
   }
   lastActiveMs = millis();
@@ -383,7 +475,7 @@ void loop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') {
-      if (line.length() && line[0] == '{') applyJson(line.c_str());
+      if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
       line = "";
     } else if (line.length() < 4096) line += c;
   }
@@ -431,11 +523,23 @@ void loop() {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
-      if (e.press || e.shortPress) { wake(); pwrWokeMs = now; lastStaticMs = 0; }
+      if (e.any) { wake(); pwrWokeMs = now; lastStaticMs = 0; }
     } else if (e.shortPress && now - pwrWokeMs > 1500) {
       setPower(SLEEP);
     }
   }
+
+  // Battery and link status (cheap I2C reads every 5 s; redraw only when something shown changed).
+  static uint32_t lastBatMs = 0;
+  if (pmuOk && (lastBatMs == 0 || now - lastBatMs > 5000)) {
+    lastBatMs = now ? now : 1;
+    batPresent = pmu.isBatteryConnect();
+    batPct = batPresent ? pmu.getBatteryPercent() : 0;
+    batCharging = pmu.isCharging();
+    vbusIn = pmu.isVbusIn();
+  }
+  uint32_t key = (batPresent << 0) | (batCharging << 1) | (vbusIn << 2) | (linkFresh() << 3) | ((uint32_t)dataSrc << 4) | ((uint32_t)(batPct & 0x7F) << 8);
+  if (key != statusKey) { statusKey = key; lastStaticMs = 0; }
 
   // Idle dimming / screen off.
   if (power == AWAKE && now - lastActiveMs > DIM_AFTER_MS) setPower(DIMMED);
