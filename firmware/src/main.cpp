@@ -32,8 +32,11 @@ static Arduino_Canvas *cv;  // static layer (rings + text); the pet is blitted o
 static uint16_t *bg;        // == cv framebuffer
 
 static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
-static const int PET_RW = 288, PET_RH = 312;  // 192x208 cell scaled by 3/2
-static const int PET_X = CX - PET_RW / 2, PET_Y = CY - PET_RH / 2;
+// The sprite only uses x 26..165, y 4..203 of its 192x208 cell. Drawing just that part (scaled 3/2)
+// keeps the pet's screen rectangle small (faster pushes) and clear of the gauge ring.
+static const int PET_SX = 26, PET_SY = 4;
+static const int PET_RW = 210, PET_RH = 300;
+static const int PET_X = CX - 144 + PET_SX * 3 / 2, PET_Y = CY - 156 + PET_SY * 3 / 2;
 static uint16_t *petRect, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
@@ -210,7 +213,7 @@ static int sel = 0;        // item shown on the home page
 static bool pttHeld = false;
 static float holdFrac = -1;  // PWR hold progress (0..1) toward opening settings, -1 = not holding
 static bool dirty = true;  // static layer needs redrawing
-static void composePet();
+static void composePet(bool be);
 
 // Animated values (home gauge): displayed % moves toward the target, charge sweep on plug-in.
 static float dispLeft = 0;
@@ -241,22 +244,29 @@ static void pt(const char *s, int x, int y, int size, uint16_t color, int align 
 }
 
 // Gauge ring made of 8 px blocks on a 10 px grid, lit clockwise from 12 o'clock.
-static void drawDial(float frac, bool show, int override = 0, float start = 0) {
+// Ring cells are computed once (position + angle), then each frame only paints them.
+static int16_t ringX[400], ringY[400];
+static float ringA[400];
+static int ringN = 0;
+static void initRing() {
   const int CELL = 10, ORG = (W - 46 * CELL) / 2;
-  for (int j = 0; j < 46; j++) {
+  for (int j = 0; j < 46; j++)
     for (int i = 0; i < 46; i++) {
       int cx = ORG + i * CELL + CELL / 2, cy = ORG + j * CELL + CELL / 2;
-      float dx = cx - CX, dy = cy - CY;
-      float d = sqrtf(dx * dx + dy * dy);
-      if (d < 205 || d > 226) continue;
+      float dx = cx - CX, dy = cy - CY, d = sqrtf(dx * dx + dy * dy);
+      if (d < 205 || d > 226 || ringN >= 400) continue;
       float a = atan2f(dx, -dy) * 0.5f / PI;
-      if (a < 0) a += 1.0f;
-      float rel = a - start; if (rel < 0) rel += 1.0f;
-      bool lit = show && rel <= frac;
-      uint16_t c = P_TRACK;
-      if (lit) c = override ? (uint16_t)override : leftColor(frac * 100.0f);
-      cv->fillRect(cx - 4, cy - 4, 8, 8, c);
+      ringX[ringN] = cx; ringY[ringN] = cy; ringA[ringN] = a < 0 ? a + 1.0f : a;
+      ringN++;
     }
+}
+static void drawDial(float frac, bool show, int override = 0, float start = 0) {
+  if (!ringN) initRing();
+  uint16_t litC = override ? (uint16_t)override : leftColor(frac * 100.0f);
+  for (int k = 0; k < ringN; k++) {
+    float rel = ringA[k] - start;
+    if (rel < 0) rel += 1.0f;
+    cv->fillRect(ringX[k] - 4, ringY[k] - 4, 8, 8, show && rel <= frac ? litC : P_TRACK);
   }
 }
 
@@ -666,8 +676,53 @@ static void drawVoice() {
   }
 }
 
+static uint32_t perfStaticUs = 0, perfFlushUs = 0, perfPetUs = 0;
+
+// What the panel currently shows of the static layer. Most frames change only the ring, a number or
+// a spinner, so only rows bands that differ are sent (a full 466x466 push takes ~56 ms).
+static uint16_t *shown = nullptr, *bandBuf = nullptr;
+static bool forceFullFlush = true;
+static int shownScreen = -1;
+static void pushSpan(int x0, int x1, int y0, int y1) {  // [x0, x1) x [y0, y1)
+  int minx = x1, maxx = -1, n = x1 - x0;
+  for (int y = y0; y < y1; y++) {
+    const uint16_t *a = bg + y * W + x0, *b = shown + y * W + x0;
+    if (!memcmp(a, b, n * 2)) continue;  // fast path: most rows are unchanged
+    int i = 0, j = n - 1;
+    while (i < n && a[i] == b[i]) i++;
+    while (j > i && a[j] == b[j]) j--;
+    if (x0 + i < minx) minx = x0 + i;
+    if (x0 + j > maxx) maxx = x0 + j;
+  }
+  if (maxx < 0) return;
+  int w = maxx - minx + 1, h = y1 - y0;
+  for (int y = y0; y < y1; y++) {
+    const uint16_t *src = bg + y * W + minx;
+    uint16_t *out = bandBuf + (y - y0) * w;
+    for (int i = 0; i < w; i++) out[i] = __builtin_bswap16(src[i]);
+    memcpy(shown + y * W + minx, src, w * 2);
+  }
+  gfx->draw16bitBeRGBBitmap(minx, y0, bandBuf, w, h);
+}
+static void flushDiff() {
+  bool petArea = pet.ok && screen == HOME;  // the pet's rectangle is owned by drawPetFrame()
+  int y = 0;
+  while (y < H) {
+    int y1 = y + 8 < H ? y + 8 : H;
+    if (y < PET_Y && y1 > PET_Y) y1 = PET_Y;
+    if (y < PET_Y + PET_RH && y1 > PET_Y + PET_RH) y1 = PET_Y + PET_RH;
+    if (petArea && y >= PET_Y && y < PET_Y + PET_RH) {
+      pushSpan(0, PET_X, y, y1);
+      pushSpan(PET_X + PET_RW, W, y, y1);
+    } else {
+      pushSpan(0, W, y, y1);
+    }
+    y = y1;
+  }
+}
 static void drawThreads();
 static void drawStatic() {
+  uint32_t t0 = micros();
   Data d;
   portENTER_CRITICAL(&dataMux);
   d = data;
@@ -683,17 +738,30 @@ static void drawStatic() {
     case THREADS: drawThreads(); break;
   }
 
-  // Flush the layer and the current pet frame together so the pet never blinks out.
+  uint32_t t1 = micros();
+  if (shown && !forceFullFlush && screen == shownScreen) {
+    flushDiff();
+    perfFlushUs = micros() - t1;
+    perfStaticUs = micros() - t0;
+    return;
+  }
+  forceFullFlush = false;
+  shownScreen = screen;
+
+  // Full flush: the layer and the current pet frame together so the pet never blinks out.
   bool withPet = pet.ok && screen == HOME;
   if (withPet) {
-    composePet();
+    composePet(false);
     for (int y = 0; y < PET_RH; y++) {
       memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
       memcpy(bg + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
     }
   }
   cv->flush();
+  perfFlushUs = micros() - t1;
+  perfStaticUs = micros() - t0;
   if (withPet) for (int y = 0; y < PET_RH; y++) memcpy(bg + (PET_Y + y) * W + PET_X, petBg + y * PET_RW, PET_RW * 2);
+  if (shown) memcpy(shown, bg, W * H * 2);
 }
 
 // ---------------------------------------------------------------- animation
@@ -724,34 +792,43 @@ static void lookAt(int x, int y) {
 
 static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; nextFrameMs = 0; }
 
-static void composePet() {
+// be = big-endian output: the panel wants MSB first, and handing it pre-swapped pixels lets the QSPI
+// driver DMA them straight out instead of swapping every pixel on the CPU.
+static int petBob = 0;  // gentle vertical float while idle (pixels), so the pet moves between frames
+static void composePet(bool be) {
   const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
   for (int y = 0; y < PET_RH; y++) {
-    memcpy(petRect + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
-    const uint16_t *row = src + (y * 2 / 3) * pet.w;
+    const uint16_t *back = bg + (PET_Y + y) * W + PET_X;
+    int sy = y - petBob;
+    bool inside = sy >= 0 && sy < PET_RH;
+    const uint16_t *row = src + (PET_SY + (inside ? sy : 0) * 2 / 3) * pet.w + PET_SX;
     uint16_t *dst = petRect + y * PET_RW;
     for (int x = 0; x < PET_RW; x++) {
-      uint16_t px = row[x * 2 / 3];
-      if (px) dst[x] = px;
+      uint16_t px = inside ? row[x * 2 / 3] : 0;
+      if (!px) px = back[x];
+      dst[x] = be ? __builtin_bswap16(px) : px;
     }
   }
 }
 
 static void drawPetFrame() {
   if (!pet.ok || screen != HOME) return;
-  composePet();
-  gfx->draw16bitRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
+  uint32_t t0 = micros();
+  composePet(true);
+  gfx->draw16bitBeRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
+  perfPetUs = micros() - t0;
 }
 
 // Idle should look alive, not twitchy: a slow two-frame breath and an occasional blink.
 static void stepIdle(uint32_t now) {
   static uint32_t breatheAt = 0, blinkAt = 0, blinkEnd = 0;
-  static int breath = 0, shown = -1;
+  static int breath = 0, shownFrame = -1;
   if (blinkAt == 0) blinkAt = now + 3000 + random(3000);
   if (now >= breatheAt) { breatheAt = now + 1100; breath ^= 1; }
   if (now >= blinkAt) { blinkEnd = now + 160; blinkAt = now + 3500 + random(5000); }
   int f = now < blinkEnd ? 2 : breath;
-  if (f != shown || curState != IDLE) { shown = f; curState = IDLE; curFrame = f; drawPetFrame(); }
+  int bob = (int)lroundf(3.0f * sinf(now * (2.0f * PI / 2800.0f)));  // slow 2.8 s float, +-3 px
+  if (f != shownFrame || curState != IDLE || bob != petBob) { shownFrame = f; curState = IDLE; curFrame = f; petBob = bob; drawPetFrame(); }
 }
 
 static void stepAnimation(uint32_t now, const char *act) {
@@ -761,6 +838,7 @@ static void stepAnimation(uint32_t now, const char *act) {
       if (lookIdx != lastLookDrawn && pet.ok) {
         curState = lookIdx < 8 ? LOOK_R : LOOK_L;
         curFrame = lookIdx % 8;
+        petBob = 0;
         oneShot = false;
         lastLookDrawn = lookIdx;
         drawPetFrame();
@@ -777,6 +855,7 @@ static void stepAnimation(uint32_t now, const char *act) {
   }
   if (now < nextFrameMs) return;
   nextFrameMs = now + 150;
+  petBob = 0;
   drawPetFrame();
   curFrame++;
   if (curFrame >= pet.frames[curState]) {
@@ -1057,8 +1136,12 @@ void setup() {
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
   cv->setTextWrap(false);  // long text must never wrap back over other elements
   bg = cv->getFramebuffer();
-  petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+  // internal RAM: the pet is composed and pushed every frame (PSRAM made that ~25 ms)
+  petRect = (uint16_t *)heap_caps_malloc(PET_RW * PET_RH * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!petRect) petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+  shown = (uint16_t *)ps_malloc(W * H * 2);
+  bandBuf = (uint16_t *)malloc(W * 8 * 2);  // internal RAM: pushed with DMA
 
   touch.setPins(TP_RESET, TP_INT);
   if (!touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) Serial.println("touch init failed");
@@ -1118,6 +1201,7 @@ void loop() {
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
       else if (line.startsWith("@@RESEND ")) resendChunks(line.substring(9));
+      else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
         micStart();
@@ -1411,17 +1495,23 @@ void loop() {
   }
   if (target < 0) target = 0;
   bool animating = false;
-  if (fabsf(dispLeft - target) > 0.4f) {
-    float step = (target - dispLeft) * 0.30f;
-    if (fabsf(step) < 0.8f) step = step < 0 ? -0.8f : 0.8f;
+  static uint32_t lastEaseMs = 0;
+  float dt = lastEaseMs ? (now - lastEaseMs) / 1000.0f : 0.03f;
+  lastEaseMs = now;
+  if (dt > 0.1f) dt = 0.1f;
+  if (fabsf(dispLeft - target) > 0.3f) {
+    // ease-out: close ~92% of the gap per 0.25 s, never slower than 20 %/s at the end
+    float step = (target - dispLeft) * (1.0f - expf(-dt * 10.0f));
+    float minStep = 20.0f * dt;
+    if (fabsf(step) < minStep) step = step < 0 ? -minStep : minStep;
     dispLeft += step;
-    if (fabsf(dispLeft - target) < 0.8f) dispLeft = target;
+    if (fabsf(dispLeft - target) < minStep) dispLeft = target;
     animating = true;
   } else dispLeft = target;
   bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
   if (chargeAnimMs && !charging) { chargeAnimMs = 0; dirty = true; }
 
-  bool frameDue = now - lastDrawMs > 60;
+  bool frameDue = now - lastDrawMs > 30;
   if (screen == HOME && (animating || charging) && frameDue) dirty = true;
   static uint32_t pulseMs = 0;
   if (batCharging && (screen == HOME || screen == BARS) && now - pulseMs > 500) { pulseMs = now; dirty = true; }
