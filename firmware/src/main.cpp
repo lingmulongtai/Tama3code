@@ -821,7 +821,12 @@ static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
 static void setPower(Power p) {
   if (p == power) return;
-  if (p == AWAKE && power != AWAKE) { dispLeft = 0; dirty = true; }  // gauge grows back in, like a boot animation
+  if (p == AWAKE && power != AWAKE) {
+    // Gauge grows back in like a boot animation. Draw the 0% frame *before* the panel turns on (or
+    // brightens), otherwise the old, full gauge flashes for a frame.
+    dispLeft = 0;
+    drawStatic();
+  }
   if (power == SLEEP) gfx->displayOn();
   power = p;
   if (p == AWAKE) applyBrightness();
