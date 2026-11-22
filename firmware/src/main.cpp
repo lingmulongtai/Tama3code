@@ -1764,6 +1764,30 @@ void loop() {
         Serial.printf("@@IMG %u %u\n", (unsigned)W, (unsigned)H);
         for (size_t o = 0; o < (size_t)W * H * 2; o += 4096) Serial.write((const uint8_t *)bg + o, min((size_t)4096, (size_t)W * H * 2 - o));
       }
+      else if (line.startsWith("@@SLIDE ")) {  // dev: "@@SLIDE <dir>" plays a swipe and reports frame times
+        wake();
+        uint32_t t0 = micros();
+        if (beginSlide(line.substring(8).toInt())) {
+          uint32_t t1 = micros();
+          int L = slide.axis ? H : W;
+          for (int i = 1; i <= 20; i++) pushSlideFrame(L * i / 20);
+          uint32_t t2 = micros();
+          slide.t = 1; slide.commit = true; finishSlide();
+          Serial.printf("slide: setup %lu us (render %lu, capture %lu), frame %lu us\n", (unsigned long)(t1 - t0), (unsigned long)perfRenderUs, (unsigned long)perfCapUs, (unsigned long)((t2 - t1) / 20));
+        } else Serial.println("slide: no target");
+      } else if (line.startsWith("@@SLIDESHOT ")) {  // dev: "@@SLIDESHOT <dir> <percent>": a mid-slide frame, big-endian
+        int dir = 0, pc = 50;
+        sscanf(line.c_str() + 12, "%d %d", &dir, &pc);
+        wake();
+        if (beginSlide(dir)) {
+          int px = (slide.axis ? H : W) * pc / 100;
+          uint16_t *img = shown;  // borrow the diff cache (a full redraw follows)
+          for (int r = 0; r < H; r++) slideRow(r, 0, W, px, img + r * W);
+          Serial.printf("@@IMGBE %u %u\n", (unsigned)W, (unsigned)H);
+          for (size_t o = 0; o < (size_t)W * H * 2; o += 4096) Serial.write((const uint8_t *)img + o, min((size_t)4096, (size_t)W * H * 2 - o));
+          slide.on = false; screen = slide.from; forceFullFlush = true; dirty = true;
+        }
+      }
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
