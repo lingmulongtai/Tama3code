@@ -898,17 +898,33 @@ static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = nev
 static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o * 2 / 3; }
 static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
+// Panel power. Arduino_CO5300::displayOn/Off wrap SLPIN/SLPOUT with 240 ms of delays, and while
+// the panel sleeps it ignores pixel writes, so the old frame would come back on wake.
+//   off: brightness 0, DISPOFF, SLPIN
+//   on : SLPOUT, (panel still dark) push a full 0% frame, DISPON, brightness
+static void panelOff() {
+  gfx->setBrightness(0);
+  bus->sendCommand(0x28);  // DISPOFF
+  delay(10);
+  bus->sendCommand(0x10);  // SLPIN
+}
+static void panelOn() {
+  bus->sendCommand(0x11);  // SLPOUT
+  delay(20);               // let the panel accept writes again
+  dispLeft = 0;            // gauge grows back in like a boot animation
+  forceFullFlush = true;   // the panel's memory no longer matches what we think is shown
+  drawStatic();
+  bus->sendCommand(0x29);  // DISPON
+}
+
 static void setPower(Power p) {
   if (p == power) return;
-  // The gauge grows back in from 0% like a boot animation. The 0% frame is prepared while the panel
-  // is off (at the moment it turns off), so waking only has to switch the panel on: no delay and no
-  // flash of the old value. From the dimmed state the panel is still visible, so draw it first.
-  if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }
-  if (power == SLEEP) gfx->displayOn();
+  if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }  // visible: draw 0% before brightening
+  if (power == SLEEP) panelOn();
   power = p;
   if (p == AWAKE) applyBrightness();
   else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
-  else { gfx->displayOff(); dispLeft = 0; drawStatic(); }
+  else panelOff();
 }
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
