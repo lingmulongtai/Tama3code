@@ -656,6 +656,7 @@ void setup() {
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     pmu.enableBattVoltageMeasure();
     pmu.enableVbusVoltageMeasure();
+    pmu.setIrqLevelTime(XPOWERS_AXP2101_IRQ_TIME_1S);  // long press = 1 s (power-off stays at 6 s)
     pmu.clearIrqStatus();
     pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
@@ -772,26 +773,25 @@ void loop() {
     dirty = true;
   }
 
-  // PWR button: single press sleeps at once; a second press within ~1 s (wakes the screen and)
-  // opens settings; holding opens settings too. Asleep -> any press wakes.
+  // PWR button: single press sleeps at once, holding (~1 s) opens settings. Asleep -> any press wakes
+  // (a hold from sleep wakes into the home screen; the long-press event itself is ignored then).
   static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrSleptMs = 0;
   if (now - lastPwrPollMs > 25) {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
-      if (e.any && now - pwrSleptMs > 300) {
-        bool dbl = pwrSleptMs && now - pwrSleptMs < 1000;
-        wake(); pwrWokeMs = now; dirty = true;
-        if (dbl || e.longPress) { screen = SETTINGS; }
+      if (e.any && now - pwrSleptMs > 400) { wake(); pwrWokeMs = now; dirty = true; }
+    } else if (now - pwrWokeMs > 1200 && now - pwrSleptMs > 1200) {
+      if (e.longPress) {
+        wake();
+        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+        else { screen = SETTINGS; dirty = true; }
+        pwrWokeMs = now;
+      } else if (e.shortPress) {
+        wake();
+        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+        else { pwrSleptMs = now; setPower(SLEEP); }
       }
-    } else if (e.longPress && now - pwrWokeMs > 1000) {
-      wake();
-      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
-      else { screen = SETTINGS; dirty = true; }
-    } else if (e.shortPress && now - pwrWokeMs > 1000) {
-      wake();
-      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
-      else { pwrSleptMs = now; setPower(SLEEP); }
     }
   }
 
