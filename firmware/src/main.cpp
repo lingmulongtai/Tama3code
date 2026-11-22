@@ -211,6 +211,18 @@ static int curFrame = 0;
 static bool oneShot = false;
 static uint32_t nextFrameMs = 0, nextIdleEventMs = 0;
 
+// Touch-to-look: the 16 "look around" frames (rows 9-10) run clockwise from straight up, 22.5 deg apart.
+static int lookIdx = -1;
+static uint32_t lookUntilMs = 0;
+static int lastLookDrawn = -1;
+static void lookAt(int x, int y) {
+  float dx = x - CX, dy = y - (CY - 50);  // aim from about head height
+  float a = atan2f(dx, -dy) * 180.0f / PI;
+  if (a < 0) a += 360.0f;
+  lookIdx = (int)(a / 22.5f + 0.5f) % 16;
+  lookUntilMs = millis() + 1200;
+}
+
 static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; nextFrameMs = 0; }
 
 static void composePet() {
@@ -233,6 +245,19 @@ static void drawPetFrame() {
 }
 
 static void stepAnimation(uint32_t now, const char *act) {
+  if (lookIdx >= 0) {
+    if (now < lookUntilMs) {
+      if (lookIdx != lastLookDrawn && pet.ok) {
+        curState = lookIdx < 8 ? LOOK_R : LOOK_L;
+        curFrame = lookIdx % 8;
+        oneShot = false;
+        lastLookDrawn = lookIdx;
+        drawPetFrame();
+      }
+      return;
+    }
+    lookIdx = -1; lastLookDrawn = -1; curState = baseState(act); curFrame = 0; nextFrameMs = 0;
+  }
   if (now < nextFrameMs) return;
   nextFrameMs = now + 120;
   drawPetFrame();
@@ -245,8 +270,7 @@ static void stepAnimation(uint32_t now, const char *act) {
   if (!oneShot && curState != baseState(act)) { curState = baseState(act); curFrame = 0; }
   if (!oneShot && curState == IDLE && now > nextIdleEventMs) {
     nextIdleEventMs = now + 6000 + random(6000);
-    int r = random(3);
-    playOnce(r == 0 ? LOOK_R : r == 1 ? LOOK_L : WAVE);
+    playOnce(WAVE);
   }
 }
 
@@ -332,6 +356,8 @@ void setup() {
 
   touch.setPins(TP_RESET, TP_INT);
   if (!touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) Serial.println("touch init failed");
+  touch.setMaxCoordinates(W, H);
+  touch.setMirrorXY(true, true);
 
   pet.ok = petInit();
   Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
@@ -362,17 +388,30 @@ void loop() {
     } else if (line.length() < 4096) line += c;
   }
 
-  // Touch: first contact wakes; a tap while awake cycles the shown item.
+  // Touch: first contact wakes. Awake: ring = next limit, pet = jump, elsewhere = pet looks there.
   static int16_t tx[1], ty[1];
-  bool touching = (now - lastTouchMs > 20) && touch.getPoint(tx, ty, 1) > 0;
-  if (now - lastTouchMs > 20) lastTouchMs = now;
-  if (touching && !touchDown) {
-    touchDown = true;
-    bool wasAwake = (power == AWAKE);
-    wake();
-    if (wasAwake) { sel++; playOnce(WAVE); lastStaticMs = 0; }
+  static int zone = 0;  // 0 look, 1 ring, 2 pet
+  bool touching = false;
+  if (now - lastTouchMs > 20) {
+    lastTouchMs = now;
+    touching = touch.getPoint(tx, ty, 1) > 0;
+  } else touching = touchDown;  // between polls keep the previous state
+  if (touching && now - lastTouchMs == 0) {
+    if (!touchDown) {
+      touchDown = true;
+      bool wasAwake = (power == AWAKE);
+      wake();
+      zone = -1;
+      if (wasAwake && page == 0) {
+        float dx = tx[0] - CX, dy = ty[0] - CY;
+        if (dx * dx + dy * dy > 190.0f * 190.0f) { zone = 1; sel++; lastStaticMs = 0; }
+        else if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
+        else zone = 0;
+      }
+    }
+    lastActiveMs = now;
+    if (zone == 0) lookAt(tx[0], ty[0]);
   } else if (!touching) touchDown = false;
-  if (touching) lastActiveMs = now;
 
   // BOOT button: short = switch page, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
