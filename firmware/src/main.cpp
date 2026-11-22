@@ -1540,6 +1540,16 @@ void loop() {
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
       else if (line.startsWith("@@RESEND ")) resendChunks(line.substring(9));
+      else if (line.startsWith("@@GO ")) {  // dev: "@@GO home|bars|settings|tlist|prs|detail <chat id>"
+        String a = line.substring(5);
+        a.trim();
+        wake();
+        if (a.startsWith("detail ")) openDetail(a.substring(7).c_str(), "");
+        else { screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME; dirty = true; }
+      } else if (line.startsWith("@@SHOT")) {  // dev: dump the static layer as raw RGB565 (no pet)
+        Serial.printf("@@IMG %u %u\n", (unsigned)W, (unsigned)H);
+        for (size_t o = 0; o < (size_t)W * H * 2; o += 4096) Serial.write((const uint8_t *)bg + o, min((size_t)4096, (size_t)W * H * 2 - o));
+      }
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
