@@ -122,15 +122,16 @@ static void applyJson(const char *json, uint8_t src) {
 struct Settings {
   String ssid, pass, url;
   uint8_t bright = 1;  // index into BRIGHTS
-  uint8_t sleep = 2;   // index into SLEEP_S (screen-off time)
+  uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
 };
 static Settings cfg;
 static SemaphoreHandle_t cfgMtx;
 static Preferences prefs;
 static const uint8_t BRIGHTS[] = {60, 130, 220};
 static const char *BRIGHT_NAMES[] = {"low", "mid", "high"};
-static const uint16_t SLEEP_S[] = {15, 30, 60, 120, 300, 0};  // 0 = never
-static const char *SLEEP_NAMES[] = {"15s", "30s", "1m", "2m", "5m", "never"};
+static const uint16_t SLEEP_S[] = {5, 10, 15, 30, 60, 120, 300, 0};  // 0 = never
+static const char *SLEEP_NAMES[] = {"5s", "10s", "15s", "30s", "1m", "2m", "5m", "never"};
+static const int N_SLEEP = sizeof(SLEEP_S) / sizeof(SLEEP_S[0]);
 static volatile bool wifiReconf = true;
 
 static void loadCfg() {
@@ -139,13 +140,13 @@ static void loadCfg() {
   cfg.pass = prefs.getString("pass", "");
   cfg.url = prefs.getString("url", "");
   cfg.bright = prefs.getUChar("bri", 1);
-  cfg.sleep = prefs.getUChar("slp", 2);
+  cfg.sleep = prefs.getUChar("slp2", 2);
   prefs.end();
 #ifdef WIFI_SSID
   if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
 #endif
   if (cfg.bright >= 3) cfg.bright = 1;
-  if (cfg.sleep >= 6) cfg.sleep = 2;
+  if (cfg.sleep >= N_SLEEP) cfg.sleep = 2;
 }
 static void saveCfg() {
   prefs.begin("tamacode", false);
@@ -153,7 +154,7 @@ static void saveCfg() {
   prefs.putString("pass", cfg.pass);
   prefs.putString("url", cfg.url);
   prefs.putUChar("bri", cfg.bright);
-  prefs.putUChar("slp", cfg.sleep);
+  prefs.putUChar("slp2", cfg.sleep);
   prefs.end();
 }
 
@@ -577,14 +578,15 @@ static TouchDrvCST92xx touch;
 static XPowersPMU pmu;
 static bool pmuOk = false;
 
-struct PwrEvents { bool any, shortPress; };
+struct PwrEvents { bool any, shortPress, longPress; };
 static PwrEvents pwrPoll() {
-  PwrEvents e{false, false};
+  PwrEvents e{false, false, false};
   if (!pmuOk) return e;
   pmu.getIrqStatus();
   bool pos = pmu.isPekeyPositiveIrq(), neg = pmu.isPekeyNegativeIrq();
   bool lng = pmu.isPekeyLongPressIrq();
   e.shortPress = pmu.isPekeyShortPressIrq();
+  e.longPress = lng;
   e.any = pos || neg || lng || e.shortPress;
   if (e.any) pmu.clearIrqStatus();
   return e;
@@ -597,7 +599,7 @@ static uint32_t lastActiveMs = 0;
 static const uint8_t BRIGHT_DIM = 20;
 
 static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = never
-static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o / 2; }
+static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o * 2 / 3; }
 static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
 static void setPower(Power p) {
@@ -685,7 +687,7 @@ static void settingsTap(int x, int y) {
   if (row < 0 || row >= SET_ROWS || (y - SET_Y0) % SET_PITCH > SET_H) return;
   switch (row) {
     case 0: startPortal(); screen = SETUP; break;
-    case 1: cfg.sleep = (cfg.sleep + 1) % 6; saveCfg(); break;
+    case 1: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
     case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
     case 3:
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
@@ -770,13 +772,18 @@ void loop() {
   }
 
   // PWR button: asleep -> any press wakes. Awake -> single press sleeps (after a short wait),
-  // double press opens settings. In settings a press goes back.
+  // double press or long press opens settings. In settings a press goes back.
   static uint32_t lastPwrPollMs = 0, pwrWokeMs = 0, pwrPendingMs = 0;
   if (now - lastPwrPollMs > 40) {
     lastPwrPollMs = now;
     PwrEvents e = pwrPoll();
     if (power == SLEEP) {
       if (e.any) { wake(); pwrWokeMs = now; dirty = true; pwrPendingMs = 0; }
+    } else if (e.longPress && now - pwrWokeMs > 1500) {
+      wake();
+      pwrPendingMs = 0;
+      if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+      else { screen = SETTINGS; dirty = true; }
     } else if (e.shortPress && now - pwrWokeMs > 1500) {
       wake();
       if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); pwrPendingMs = 0; }

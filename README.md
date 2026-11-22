@@ -34,5 +34,5 @@ sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
 
 ## Controls
 - Touch: wake; ring = next limit, pet = jump, elsewhere = pet looks there. BOOT short press: next screen.
-  BOOT hold: push-to-talk (not wired up yet). PWR once: screen off / on. PWR twice: settings.
+  BOOT hold: push-to-talk (not wired up yet). PWR once: screen off / on. PWR twice or hold: settings.
 - Sleep time is configurable in Settings (dims 10 s before the screen turns off).
