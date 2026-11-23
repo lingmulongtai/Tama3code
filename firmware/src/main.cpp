@@ -18,6 +18,8 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include "esp_core_dump.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
@@ -1089,6 +1091,37 @@ static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = nev
 static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o * 2 / 3; }
 static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
+// Screen off on battery ("low power"): touch is not polled (only the buttons wake us), Wi-Fi is switched
+// off, and the CPU light-sleeps between button checks. On USB power none of this happens: the serial
+// bridge needs the USB link, and touch may still wake the screen.
+// The CST9217's own sleep command is never used: on this board its reset line does not bring it back,
+// so it would stay deaf until the battery is disconnected. Left alone it idles in its own low-power scan.
+static volatile bool wifiWanted = true, wifiIsOff = false;
+static bool lowPower = false;
+static uint32_t napUntilMs = 0;       // dev: "@@NAP <s>" naps even on USB power until then
+static uint32_t napCount = 0, napGpio = 0;
+static void enterLowPower() {
+  if (lowPower) return;
+  lowPower = true;
+  wifiWanted = false;
+  micPower(false);
+}
+static void exitLowPower() {
+  if (!lowPower) return;
+  lowPower = false;
+  wifiWanted = true;
+}
+// One light sleep: back after 250 ms (to poll the PWR button through the PMIC) or at once on BOOT.
+static void nap() {
+  esp_sleep_enable_timer_wakeup(250 * 1000);
+  gpio_wakeup_enable((gpio_num_t)BOOT_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_light_sleep_start();
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) napGpio++;
+  gpio_wakeup_disable((gpio_num_t)BOOT_PIN);
+  napCount++;
+}
+
 // Panel power. Arduino_CO5300::displayOn/Off wrap SLPIN/SLPOUT with 240 ms of delays, and while
 // the panel sleeps it ignores pixel writes, so the old frame would come back on wake.
 //   off: brightness 0, DISPOFF, SLPIN
@@ -1112,7 +1145,7 @@ static void setPower(Power p) {
   if (p == power) return;
   if (p == SLEEP && slide.on) { slide.on = false; screen = slide.from; }  // panelOn redraws in full
   if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }  // visible: draw 0% before brightening
-  if (power == SLEEP) panelOn();
+  if (power == SLEEP) { exitLowPower(); panelOn(); }
   power = p;
   if (p == AWAKE) applyBrightness();
   else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
@@ -1124,6 +1157,12 @@ static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 static void wifiTask(void *) {
   uint32_t lastGet = 0;
   for (;;) {
+    if (!wifiWanted) {  // screen off on battery: radio off
+      if (!wifiIsOff) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); wifiIsOff = true; }
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    if (wifiIsOff) { WiFi.mode(WIFI_STA); wifiIsOff = false; wifiReconf = true; }
     if (wifiReconf) {
       wifiReconf = false;
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
@@ -1212,6 +1251,8 @@ static void voiceUploadTask(void *) {
   size_t bytes = micSamples() * 2;
   const uint8_t *d = (const uint8_t *)micData();
   String url;
+  // Woken from sleep to talk: the radio may still be reconnecting.
+  for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) vTaskDelay(pdMS_TO_TICKS(100));
   if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
     if (voiceTo[0]) url += String("&to=") + voiceTo;
     HTTPClient http;
@@ -1814,7 +1855,12 @@ void loop() {
         }
       }
       else if (line.startsWith("@@CRASH")) printCrash();
-      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+      else if (line.startsWith("@@NAP ")) {  // dev: "@@NAP <s>": screen off and battery-style naps even on USB
+        napUntilMs = millis() + line.substring(6).toInt() * 1000UL;
+        napCount = napGpio = 0;
+        setPower(SLEEP);
+      }
+      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u, naps %lu (%lu by BOOT), wifi %d\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
@@ -1876,7 +1922,7 @@ void loop() {
   static float maxMove = 0, yAccum = 0;
   static bool tapValid = false;
   bool touching = false;
-  if (now - lastTouchMs > 20) {
+  if (!lowPower && now - lastTouchMs > 20) {
     lastTouchMs = now;
     touching = touch.getPoint(tx, ty, 1) > 0;
   } else touching = touchDown;  // between polls keep the previous state
@@ -2137,7 +2183,19 @@ void loop() {
     if (power != SLEEP && (detReqMs == 0 || now - detReqMs > 4000)) requestDetail();
   }
 
-  if (power == SLEEP) { delay(30); return; }
+  if (power == SLEEP) {
+    bool napDev = napUntilMs && (int32_t)(napUntilMs - now) > 0;
+    if (napUntilMs && !napDev) {
+      napUntilMs = 0;
+      wake();
+      Serial.printf("nap: %lu naps, %lu by BOOT\n", (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
+    } else if ((!vbusIn || napDev) && vs == V_NONE && !bootDown && !pttHeld) {
+      enterLowPower();
+      if (wifiIsOff) { nap(); return; }
+    }
+    delay(30);
+    return;
+  }
 
   // Home gauge eases toward the selected limit's value (also plays on boot and when switching provider).
   float target = 0;
@@ -2184,6 +2242,6 @@ void loop() {
     serialUploadPending = false;
     uploadSerialInline();
   }
-  stepAnimation(now, act);
+  if (power == AWAKE) stepAnimation(now, act);  // dimmed: the pet holds still
   delay(5);
 }
