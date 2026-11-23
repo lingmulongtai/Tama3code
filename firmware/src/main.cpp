@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <esp_partition.h>
+#include "miniz.h"  // the ROM's inflate (pet frames)
 
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
@@ -35,14 +36,14 @@ static Arduino_Canvas *cv;  // static layer (rings + text); the pet is blitted o
 static uint16_t *bg;        // == cv framebuffer
 
 static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
-// The sprite only uses x 26..165, y 4..203 of its 192x208 cell. Drawing just that part (scaled 3/2)
-// keeps the pet's screen rectangle small (faster pushes) and clear of the gauge ring.
-static const int PET_SX = 26, PET_SY = 4;
-static const int PET_RW = 210, PET_RH = 300;
+// The pet's screen rectangle, inside the gauge ring. Only the part of the 192x208 cell a pet actually
+// draws in (its bounding box, from the pack) is shown: scaled to fit, at most 3/2, and centred.
+static const int PET_RW = 260, PET_RH = 300;
 // The CO5300 takes windows that start on an even column/row and span an even count: keep both even.
-static const int PET_X = (CX - 144 + PET_SX * 3 / 2) & ~1, PET_Y = (CY - 156 + PET_SY * 3 / 2) & ~1;
+static const int PET_X = (CX - PET_RW / 2) & ~1, PET_Y = (CY - PET_RH / 2) & ~1;
+static int16_t petCol[PET_RW], petRow[PET_RH];  // source column / row for each screen one, -1 = empty
 // petStrip: a few rows of the pet, composed and pushed in turn (internal RAM, so composing stays fast;
-// a whole 210x300 frame there took 126 KB and left Wi-Fi too little to run HTTP requests).
+// a whole pet frame there took 126 KB and left Wi-Fi too little to run HTTP requests).
 static const int PET_STRIP = 24;
 static uint16_t *petStrip, *petBg;
 
@@ -60,32 +61,86 @@ static bool linkFresh() { return lastDataMs && millis() - lastDataMs < 15000; }
 // ---------------------------------------------------------------- pet blob
 enum PetState : uint8_t { IDLE, RUN_R, RUN_L, WAVE, JUMP, FAILED, WAITING, RUNNING, REVIEW, LOOK_R, LOOK_L, N_STATES };
 
+// The pet partition holds a pack of pets (tools/convert_pet.py): each frame is a zlib stream of 192x208
+// RGB565 pixels, inflated with the ROM's miniz into a PSRAM buffer when the shown frame changes.
 struct Pet {
   bool ok = false;
   uint16_t w = 0, h = 0, n = 0;
   uint16_t frames[16] = {};
-  const uint16_t *start[16] = {};
+  uint16_t first[16] = {};  // index of each state's first frame
+  uint16_t box[4] = {};     // drawn area of the cell: x, y, w, h
+  const uint8_t *block = nullptr;
+  const uint32_t *offs = nullptr;  // frame i is block[offs[i] .. offs[i + 1])
+  char name[24] = "";
 } pet;
+static const uint8_t *petPack = nullptr;
+static uint16_t petCount = 0;
+static uint16_t *petFrameBuf = nullptr;
+static tinfl_decompressor *petInfl = nullptr;
+static int petCached = -1;  // frame index held in petFrameBuf
 
-static bool petInit() {
+static bool petSelect(int i) {
+  pet.ok = false;
+  petCached = -1;
+  if (!petPack || i < 0 || i >= petCount || !petFrameBuf || !petInfl) return false;
+  uint32_t bo;
+  memcpy(&bo, petPack + 8 + 4 * i, 4);
+  const uint8_t *b = petPack + bo;
+  memcpy(pet.name, b, 24);
+  pet.name[23] = 0;
+  memcpy(&pet.w, b + 24, 2);
+  memcpy(&pet.h, b + 26, 2);
+  memcpy(&pet.n, b + 28, 2);
+  memcpy(pet.box, b + 30, 8);
+  if (pet.n == 0 || pet.n > 16 || pet.w != 192 || pet.h != 208) return false;
+  if (!pet.box[2] || !pet.box[3] || pet.box[0] + pet.box[2] > pet.w || pet.box[1] + pet.box[3] > pet.h) return false;
+  memset(pet.frames, 0, sizeof pet.frames);
+  int total = 0;
+  for (int k = 0; k < pet.n; k++) {
+    memcpy(&pet.frames[k], b + 38 + 2 * k, 2);
+    pet.first[k] = total;
+    total += pet.frames[k];
+  }
+  pet.block = b;
+  pet.offs = (const uint32_t *)(b + ((38 + 2 * pet.n + 3) & ~3));
+  // Scale (x256) so the drawn area fits the rectangle, never above 3/2; nearest-neighbour maps.
+  int sc = min(384, min(PET_RW * 256 / pet.box[2], PET_RH * 256 / pet.box[3]));
+  int dw = pet.box[2] * sc / 256, dh = pet.box[3] * sc / 256;
+  int ox = (PET_RW - dw) / 2, oy = (PET_RH - dh) / 2;
+  for (int x = 0; x < PET_RW; x++) petCol[x] = x >= ox && x < ox + dw ? pet.box[0] + (x - ox) * 256 / sc : -1;
+  for (int y = 0; y < PET_RH; y++) petRow[y] = y >= oy && y < oy + dh ? pet.box[1] + (y - oy) * 256 / sc : -1;
+  return pet.ok = pet.frames[0] > 0;
+}
+
+static bool petInit(int which) {
   const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "pet");
   if (!p) return false;
   const void *ptr = nullptr;
   esp_partition_mmap_handle_t handle;
   if (esp_partition_mmap(p, 0, p->size, ESP_PARTITION_MMAP_DATA, &ptr, &handle) != ESP_OK) return false;
   const uint8_t *b = (const uint8_t *)ptr;
-  if (memcmp(b, "PETB", 4) != 0) return false;
-  memcpy(&pet.w, b + 4, 2);
-  memcpy(&pet.h, b + 6, 2);
-  memcpy(&pet.n, b + 8, 2);
-  if (pet.n == 0 || pet.n > 16 || pet.w != 192 || pet.h != 208) return false;
-  size_t off = 10 + 2 * pet.n;
-  for (int i = 0; i < pet.n; i++) {
-    memcpy(&pet.frames[i], b + 10 + 2 * i, 2);
-    pet.start[i] = (const uint16_t *)(b + off);
-    off += (size_t)pet.frames[i] * pet.w * pet.h * 2;
+  if (memcmp(b, "PETP", 4) != 0) return false;
+  memcpy(&petCount, b + 6, 2);
+  petPack = b;
+  petFrameBuf = (uint16_t *)ps_malloc(192 * 208 * 2);
+  // internal RAM: inflating with its tables in PSRAM is several times slower
+  petInfl = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return petSelect(which < petCount ? which : 0) || petSelect(0);
+}
+
+// Pixels of one frame. A state the pet doesn't have (older atlases lack the look rows) shows idle.
+static const uint16_t *petFrame(int state, int frame) {
+  if (state >= pet.n || !pet.frames[state]) state = IDLE;
+  int idx = pet.first[state] + frame % pet.frames[state];
+  if (idx != petCached) {
+    size_t inLen = pet.offs[idx + 1] - pet.offs[idx], outLen = (size_t)pet.w * pet.h * 2;
+    tinfl_init(petInfl);
+    tinfl_status st = tinfl_decompress(petInfl, pet.block + pet.offs[idx], &inLen, (uint8_t *)petFrameBuf, (uint8_t *)petFrameBuf,
+                                       &outLen, TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (st != TINFL_STATUS_DONE) memset(petFrameBuf, 0, (size_t)pet.w * pet.h * 2);
+    petCached = idx;
   }
-  return off <= p->size;
+  return petFrameBuf;
 }
 
 // ---------------------------------------------------------------- shared data
@@ -243,6 +298,7 @@ struct Settings {
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
+  uint8_t pet = 0;         // which pet of the pack
 };
 static Settings cfg;
 static SemaphoreHandle_t cfgMtx;
@@ -262,6 +318,7 @@ static void loadCfg() {
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
+  cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
 #ifdef WIFI_SSID
   if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
@@ -277,6 +334,7 @@ static void saveCfg() {
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
   prefs.putBool("vauto", cfg.voiceAuto);
+  prefs.putUChar("pet", cfg.pet);
   prefs.end();
 }
 
@@ -511,7 +569,7 @@ static void drawBars(const Data &d) {
 }
 
 // Settings rows (touch targets share these rectangles).
-static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 7;
+static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
 static String wifiStatusLine() {
   if (cfg.ssid.isEmpty()) return "not configured";
   if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
@@ -532,8 +590,9 @@ static void drawSettings() {
   snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
   snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
   snprintf(rows[4], 32, "Send to: %s", sendToLabel);
-  snprintf(rows[5], 32, "Forget Wi-Fi");
-  snprintf(rows[6], 32, "Back");
+  snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
+  snprintf(rows[6], 32, "Forget Wi-Fi");
+  snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
     int y = SET_Y0 + i * SET_PITCH;
     cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
@@ -542,8 +601,8 @@ static void drawSettings() {
   }
   String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
   if (ssid.length() > 14) ssid = ssid.substring(0, 14);
-  pt(("Wi-Fi " + ssid).c_str(), CX, 358, 2, P_DIM);
-  pt(wifiStatusLine().c_str(), CX, 378, 2, P_DIM);
+  pt(("Wi-Fi " + ssid).c_str(), CX, 392, 2, P_DIM);
+  pt(wifiStatusLine().c_str(), CX, 412, 2, P_DIM);
 }
 
 // ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
@@ -972,6 +1031,7 @@ static int lookIdx = -1;
 static uint32_t lookUntilMs = 0;
 static int lastLookDrawn = -1;
 static void lookAt(int x, int y) {
+  if (!pet.frames[LOOK_R] || !pet.frames[LOOK_L]) return;  // older atlases have no look rows
   float dx = x - CX, dy = y - (CY - 50);  // aim from about head height
   float a = atan2f(dx, -dy) * 180.0f / PI;
   if (a < 0) a += 360.0f;
@@ -986,15 +1046,16 @@ static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; n
 static int petBob = 0;  // gentle vertical float while idle (pixels), so the pet moves between frames
 // Rows [y0, y1) of the pet over the layer in bg, into dst (row y0 at dst, rows stride pixels apart).
 static void composePet(bool be, uint16_t *dst0, int stride, int y0, int y1) {
-  const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
+  const uint16_t *src = petFrame(curState, curFrame);
   for (int y = y0; y < y1; y++) {
     const uint16_t *back = bg + (PET_Y + y) * W + PET_X;
     int sy = y - petBob;
-    bool inside = sy >= 0 && sy < PET_RH;
-    const uint16_t *row = src + (PET_SY + (inside ? sy : 0) * 2 / 3) * pet.w + PET_SX;
+    int r = sy >= 0 && sy < PET_RH ? petRow[sy] : -1;
+    const uint16_t *row = src + (r < 0 ? 0 : r) * pet.w;
     uint16_t *dst = dst0 + (y - y0) * stride;
     for (int x = 0; x < PET_RW; x++) {
-      uint16_t px = inside ? row[x * 2 / 3] : 0;
+      int c = petCol[x];
+      uint16_t px = r >= 0 && c >= 0 ? row[c] : 0;
       if (!px) px = back[x];
       dst[x] = be ? __builtin_bswap16(px) : px;
     }
@@ -1581,8 +1642,8 @@ void setup() {
   touch.setMaxCoordinates(W, H);
   touch.setMirrorXY(true, true);
 
-  pet.ok = petInit();
-  Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
+  petInit(cfg.pet);
+  Serial.printf("pet: %s (%u in pack)\n", pet.ok ? pet.name : "missing (flash firmware/data/pet.bin to the 'pet' partition)", (unsigned)petCount);
   lastActiveMs = millis();
   WiFi.mode(WIFI_STA);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 1, nullptr, 0);
@@ -1792,14 +1853,22 @@ static void settingsTap(int x, int y) {
     case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
     case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
     case 4: threadsReturn = SETTINGS; thrScroll = 0; screen = THREADS; break;
-    case 5:
+    case 5:  // next pet in the pack
+      if (petCount > 1) {
+        int i = petSelect((cfg.pet + 1) % petCount) ? (cfg.pet + 1) % petCount : 0;
+        if (i == 0) petSelect(0);
+        cfg.pet = i;
+        saveCfg();
+      }
+      break;
+    case 6:
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
       cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
       xSemaphoreGive(cfgMtx);
       saveCfg();
       wifiReconf = true;
       break;
-    case 6: goHome(); return;
+    case 7: goHome(); return;
   }
   dirty = true;
 }
@@ -1855,6 +1924,12 @@ void loop() {
         }
       }
       else if (line.startsWith("@@CRASH")) printCrash();
+      else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
+        int i = line.substring(6).toInt();
+        if (petSelect(i)) { cfg.pet = i; saveCfg(); } else petSelect(cfg.pet);
+        forceFullFlush = true; dirty = true;
+        Serial.printf("pet: %s\n", pet.name);
+      }
       else if (line.startsWith("@@NAP ")) {  // dev: "@@NAP <s>": screen off and battery-style naps even on USB
         napUntilMs = millis() + line.substring(6).toInt() * 1000UL;
         napCount = napGpio = 0;
