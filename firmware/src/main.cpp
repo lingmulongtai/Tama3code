@@ -1966,7 +1966,12 @@ void loop() {
 
   // BOOT button: short = next screen, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
-  if (boot && !bootDown) { bootDown = true; bootDownMs = now; }
+  if (boot && !bootDown) { bootDown = true; bootDownMs = now; micPower(true); }  // warm up in case it becomes a hold
+  { // the mic codec only runs around push-to-talk
+    static uint32_t micBusyMs = 0;
+    if (bootDown || micRecording()) micBusyMs = now;
+    else if (micIsOn() && now - micBusyMs > 3000) micPower(false);
+  }
   if (boot && bootDown && !pttHeld && vs == V_NONE && now - bootDownMs > 600) {
     wake();
     if (micStart()) {
