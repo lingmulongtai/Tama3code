@@ -11,13 +11,13 @@ T3 Code  <--ws-->  bridge (Node)  --USB serial / Wi-Fi-->  ESP32-S3 round displa
 ## Parts
 - `bridge/` Node script: pairs with T3 Code (read-only token) and serves compact usage JSON.
 - `firmware/` PlatformIO (Arduino) firmware: rings, pet animation, touch, sleep, buttons.
-- `tools/` fetch a pet from codex-pets.net and convert its spritesheet to an RGB565 blob.
+- `tools/` fetch pets from codex-pets.net and pack their spritesheets (zlib RGB565) for the pet partition.
 
 ## Quick start
 ```sh
 python3.12 -m venv .venv && .venv/bin/pip install pillow platformio "click<8.2"
-tools/fetch_pet.sh maomao-kusuriya                 # third-party art, not committed
-.venv/bin/python tools/convert_pet.py              # -> firmware/data/pet.bin
+tools/fetch_pet.sh maomao-kusuriya xiaoba          # third-party art, not committed
+.venv/bin/python tools/convert_pet.py maomao-kusuriya xiaoba   # -> firmware/data/pet.bin
 cd firmware && ../.venv/bin/pio run -t upload      # flash firmware
 tools/flash_pet.sh                                 # flash pet.bin to the `pet` partition
 node bridge/bridge.mjs --serial /dev/cu.usbmodemXXXX   # dev: feed over USB
@@ -46,3 +46,7 @@ sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
 - BOOT short press: usage bars / next page / back. BOOT hold: voice input (approve with SEND, or
   QUEUE / STEER when the chat is busy). PWR once: screen off / on. PWR hold (~1 s): settings.
 - Sleep time is configurable in Settings (dims 10 s before the screen turns off).
+- Settings -> Pet: switch between the pets in the pack (any codex-pets.net slugs; about 4-6 fit in
+  the 7 MB partition). Older 9-row pets have no look-around frames, so they don't follow touches.
+- Battery: with the screen off and no USB power, Wi-Fi is switched off, touch is not read (wake with
+  PWR or BOOT) and the CPU light-sleeps; the mic codec only runs around push-to-talk.
