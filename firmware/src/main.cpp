@@ -17,10 +17,12 @@
 #include <U8g2lib.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <WiFi.h>
 #include "esp_core_dump.h"
 #include "esp_sleep.h"
 #include "esp_wifi.h"
+#include "qrcode.h"  // esp_qrcode (bundled with the core)
 #include "driver/gpio.h"
 
 #if __has_include("secrets.h")
@@ -659,31 +661,64 @@ static void drawSettings() {
 
 // ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
 static WebServer server(80);
+static DNSServer dns;  // answers every name with the device, so the phone's sign-in sheet opens the form
 static volatile bool portalOn = false;
 static uint32_t portalSavedMs = 0;
 static char apName[24], apPass[12];
 static String scanOptions;
 
+// QR code of the device's own Wi-Fi: phone cameras offer to join it.
+static const int QR_MAX = 41;  // version 6
+static uint8_t qrMods[QR_MAX * QR_MAX];
+static int qrN = 0;
+static void qrKeep(esp_qrcode_handle_t q) {
+  int n = esp_qrcode_get_size(q);
+  if (n > QR_MAX) return;
+  for (int y = 0; y < n; y++)
+    for (int x = 0; x < n; x++) qrMods[y * n + x] = esp_qrcode_get_module(q, x, y);
+  qrN = n;
+}
+static void makeQr(const char *text) {
+  esp_qrcode_config_t c = {qrKeep, 6, ESP_QRCODE_ECC_LOW};
+  qrN = 0;
+  esp_qrcode_generate(&c, text);
+}
+// Dark modules on a white field with a 3-module quiet zone (cameras want dark-on-light).
+static int drawQr(int cx, int top, int scale) {
+  if (!qrN) return 0;
+  int side = (qrN + 6) * scale, x0 = cx - side / 2;
+  cv->fillRect(x0, top, side, side, 0xFFFF);
+  for (int y = 0; y < qrN; y++)
+    for (int x = 0; x < qrN; x++)
+      if (qrMods[y * qrN + x]) cv->fillRect(x0 + (x + 3) * scale, top + (y + 3) * scale, scale, scale, 0x0000);
+  return side;
+}
+
 static String htmlEscape(String s) {
   s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;"); s.replace("\"", "&quot;");
   return s;
 }
-static void portalRoot() {
+static String portalPage() {
   String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>tamacode</title>"
                "<style>body{font:16px system-ui;background:#10131c;color:#dde;margin:0;padding:20px;max-width:420px}"
                "input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;font-size:16px;border-radius:8px;border:1px solid #345;background:#1b2030;color:#eef}"
                "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}h2{font-size:16px;margin-top:28px}small{color:#889}"
                ".net{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #234}.net span{flex:1;overflow-wrap:anywhere}"
-               ".net button{width:auto;margin:0;padding:8px 12px;background:#5a2a34}</style>"
+               ".net button{width:auto;margin:0;padding:8px 12px;background:#5a2a34}"
+               ".pick{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 12px;background:#1b2030;font-weight:400}"
+               ".pick b{float:right;color:#889;font-weight:400}</style>"
                "<h1>tamacode Wi-Fi setup</h1><form method=post action=/save>"
-               "<label>Wi-Fi name (SSID)</label><input id=s name=ssid list=nets required><datalist id=nets>");
-  h += scanOptions;
-  h += F("</datalist><label>Password</label><input name=pass type=password value=''><small>For a saved network, leave empty to keep its password.</small>"
+               "<label>Wi-Fi name (SSID)</label><input id=s name=ssid required autocapitalize=off autocorrect=off>"
+               "<small>Nearby (tap to pick):</small><div>");
+  h += scanOptions.length() ? scanOptions : String(F("<small> none found</small>"));
+  h += F("</div><small>Hotspot of this phone not listed? Type its name (iPhone: Settings > General > About > Name). "
+         "tamacode needs 2.4 GHz: on iPhone turn on Maximize Compatibility.</small>"
+         "<label style='display:block;margin-top:14px'>Password</label><input name=pass type=password value=''><small>For a saved network, leave empty to keep its password.</small>"
          "<label style='display:block;margin-top:14px'>Bridge URL</label><input id=u name=url value=\"");
   xSemaphoreTake(cfgMtx, portMAX_DELAY);
   h += htmlEscape(cfg.url);
   h += F("\" placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts. Empty: use another saved network's URL.</small>"
-         "<button>Save</button></form>");
+         "<button>Save</button></form><form method=post action=/scan><button style='background:#2a3550'>Rescan nearby Wi-Fi</button></form>");
   h += "<h2>Saved networks (" + String(cfg.nNets) + "/" + String(MAX_NETS) + ")</h2>";
   if (!cfg.nNets) h += F("<small>None yet.</small>");
   for (int i = 0; i < cfg.nNets; i++) {
@@ -694,9 +729,11 @@ static void portalRoot() {
   if (cfg.nNets >= MAX_NETS) h += F("<small>Full: saving a new network forgets the one used least recently.</small>");
   xSemaphoreGive(cfgMtx);
   // picking a saved network fills in its bridge URL
-  h += F("<script>s.oninput=()=>{for(const f of document.querySelectorAll('.net'))if(f.ssid.value==s.value)u.value=f.dataset.u}</script>");
-  server.send(200, "text/html", h);
+  h += F("<script>s.oninput=()=>{for(const f of document.querySelectorAll('.net'))if(f.ssid.value==s.value)u.value=f.dataset.u};"
+         "for(const b of document.querySelectorAll('.pick'))b.onclick=()=>{s.value=b.dataset.s;s.oninput();document.querySelector('[name=pass]').focus()}</script>");
+  return h;
 }
+static void portalRoot() { server.send(200, "text/html", portalPage()); }
 static void portalForget() {
   String ssid = server.arg("ssid");
   xSemaphoreTake(cfgMtx, portMAX_DELAY);
@@ -738,31 +775,68 @@ static void portalSave() {
   portalSavedMs = millis();
 }
 
+// Nearby networks as tap targets, strongest first, each name once.
+static void scanNearby() {
+  int n = WiFi.scanNetworks();
+  if (n < 0) { delay(500); n = WiFi.scanNetworks(); }
+  scanOptions = "";
+  String seen = "\n";
+  for (int i = 0, shown = 0; i < n && shown < 15; i++) {
+    String id = WiFi.SSID(i);
+    if (id.isEmpty() || seen.indexOf("\n" + id + "\n") >= 0) continue;
+    seen += id + "\n";
+    int r = WiFi.RSSI(i), bars = r > -60 ? 3 : r > -72 ? 2 : 1;
+    String e = htmlEscape(id);
+    scanOptions += "<button type=button class=pick data-s=\"" + e + "\">" + e + "<b>" + String("|||").substring(0, bars) +
+                   (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " open" : "") + "</b></button>";
+    shown++;
+  }
+  WiFi.scanDelete();
+}
+static void portalScan() {
+  scanNearby();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+static void portalRedirect() {  // captive-portal probes (and any other URL) land on the form
+  server.sendHeader("Location", "http://192.168.4.1/");
+  server.send(302);
+}
+static int portalPhones = 0;
+
 static void startPortal() {
   if (portalOn) return;
   uint8_t mac[6];
   WiFi.macAddress(mac);
   snprintf(apName, sizeof apName, "tamacode-%02X%02X", mac[4], mac[5]);
   snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  portalOn = true;  // first: the Wi-Fi task stops looking for networks
+  WiFi.setAutoReconnect(false);  // a join attempt hops channels and drops the phone off our AP
+  esp_wifi_disconnect();
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(apName, apPass);
-  int n = WiFi.scanNetworks();
-  scanOptions = "";
-  for (int i = 0; i < n && i < 20; i++) scanOptions += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
-  WiFi.scanDelete();
+  scanNearby();
+  char q[64];
+  snprintf(q, sizeof q, "WIFI:T:WPA;S:%s;P:%s;;", apName, apPass);
+  makeQr(q);
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(53, "*", WiFi.softAPIP());
   server.on("/", HTTP_GET, portalRoot);
   server.on("/save", HTTP_POST, portalSave);
   server.on("/forget", HTTP_POST, portalForget);
-  server.onNotFound(portalRoot);
+  server.on("/scan", HTTP_POST, portalScan);
+  server.onNotFound(portalRedirect);
   server.begin();
-  portalOn = true;
   portalSavedMs = 0;
+  portalPhones = 0;
 }
 static void stopPortal() {
   if (!portalOn) return;
   server.stop();
+  dns.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   portalOn = false;
   wifiReconf = true;
 }
@@ -774,14 +848,21 @@ static void drawSetup() {
     pt("connecting...", CX, CY + 20, 2, P_DIM);
     return;
   }
-  pt("1. Join this Wi-Fi", CX, 100, 2, P_DIM);
-  pt(apName, CX, 128, 2, P_WHITE);
-  pt("password", CX, 164, 2, P_DIM);
-  pt(apPass, CX, 192, 3, P_BLUE);
-  pt("2. Open in browser", CX, 250, 2, P_DIM);
-  pt("192.168.4.1", CX, 278, 3, P_WHITE);
-  pt("3. Fill the form", CX, 330, 2, P_DIM);
-  pt("tap screen to cancel", CX, 392, 2, P_DIM);
+  if (portalPhones > 0) {  // a phone joined: the form is next
+    pt("Phone connected", CX, 150, 3, P_GREEN);
+    pt("The setup page opens", CX, 210, 2, P_WHITE);
+    pt("on the phone.", CX, 234, 2, P_WHITE);
+    pt("If not, open", CX, 280, 2, P_DIM);
+    pt("192.168.4.1", CX, 308, 3, P_WHITE);
+    pt("tap screen to cancel", CX, 392, 2, P_DIM);
+    return;
+  }
+  int side = drawQr(CX, 76, 6);
+  int y = 76 + side + 22;
+  pt("Scan with phone camera", CX, y, 2, P_WHITE);
+  pt(apName, CX, y + 30, 2, P_DIM);
+  pt((String("pass ") + apPass).c_str(), CX, y + 52, 2, P_DIM);
+  pt("tap to cancel", CX, y + 84, 2, P_DIM);
 }
 
 // ---------------------------------------------------------------- voice input
@@ -2027,7 +2108,12 @@ void loop() {
   static String line;
   uint32_t now = millis();
 
-  if (portalOn) server.handleClient();
+  if (portalOn) {
+    dns.processNextRequest();
+    server.handleClient();
+    int phones = WiFi.softAPgetStationNum();
+    if (phones != portalPhones) { portalPhones = phones; dirty = true; }
+  }
   if (netsDirty) { netsDirty = false; saveCfg(); }
   if (portalSavedMs && now - portalSavedMs > 2500) { stopPortal(); screen = SETTINGS; dirty = true; portalSavedMs = 0; }
 
@@ -2037,12 +2123,17 @@ void loop() {
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
       else if (line.startsWith("@@RESEND ")) resendChunks(line.substring(9));
-      else if (line.startsWith("@@GO ")) {  // dev: "@@GO home|bars|settings|tlist|prs|detail <chat id>"
+      else if (line.startsWith("@@GO ")) {  // dev: "@@GO home|bars|settings|setup|tlist|prs|detail <chat id>"
         String a = line.substring(5);
         a.trim();
         wake();
         if (a.startsWith("detail ")) openDetail(a.substring(7).c_str(), "");
-        else { screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME; dirty = true; }
+        else if (a == "setup") { startPortal(); screen = SETUP; dirty = true; }
+        else {
+          if (screen == SETUP) stopPortal();
+          screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME;
+          dirty = true;
+        }
       } else if (line.startsWith("@@SHOT")) {  // dev: dump the static layer as raw RGB565 (no pet)
         Serial.printf("@@IMG %u %u\n", (unsigned)W, (unsigned)H);
         for (size_t o = 0; o < (size_t)W * H * 2; o += 4096) Serial.write((const uint8_t *)bg + o, min((size_t)4096, (size_t)W * H * 2 - o));
@@ -2088,6 +2179,7 @@ void loop() {
         xSemaphoreGive(cfgMtx);
         if (i >= 0) saveCfg();
       }
+      else if (line.startsWith("@@PORTAL")) Serial.printf("@@HTML %s\n@@ENDHTML\n", portalPage().c_str());  // dev: the setup page
       else if (line.startsWith("@@NETS")) {  // dev: saved networks (no passwords) and the one in use
         xSemaphoreTake(cfgMtx, portMAX_DELAY);
         for (int i = 0; i < cfg.nNets; i++) Serial.printf("net %d: %s url=%s pass=%s\n", i, cfg.nets[i].ssid.c_str(), cfg.nets[i].url.length() ? "yes" : "-", cfg.nets[i].pass.length() ? "yes" : "-");
