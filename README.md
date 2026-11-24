@@ -31,10 +31,21 @@ The bridge has no npm dependencies (Node 22+). On an always-on machine (macOS, L
 Windows) run `node bridge/bridge.mjs` without `--serial` and point the device at it over Wi-Fi.
 
 ## Wi-Fi
-Hold PWR -> Settings -> Wi-Fi setup. The device opens a temporary Wi-Fi network
-(name and password are shown on screen); join it from a phone, open 192.168.4.1 and fill in
-your Wi-Fi and the bridge URL (the bridge prints `device URL: ...` on start). Settings also has
-sleep time, brightness and "Forget Wi-Fi". Everything is stored in flash (NVS).
+Hold PWR -> Settings -> Wi-Fi setup. The device opens a temporary Wi-Fi network and shows a QR
+code for it: scan it with the phone camera to join, and the setup page opens by itself (otherwise
+open 192.168.4.1). Tap a nearby network (or type its name), enter the password and the bridge URL
+(the bridge prints `device URL: ...` on start).
+
+Up to five networks are saved, each with its own bridge URL (left empty, it borrows another saved
+network's). The device first rejoins the network it used last; if that fails it scans and joins the
+strongest saved one in range. The setup page lists the saved networks with a Forget button each;
+Settings -> "Forget all Wi-Fi" clears them. Everything is stored in flash (NVS).
+
+Phone hotspot: the device is 2.4 GHz only, so on iPhone turn on "Maximize Compatibility". An
+iPhone usually can't run its hotspot while it is joined to the device's setup network, so its
+hotspot may not be in the nearby list: type its name (Settings > General > About > Name). The
+bridge has to be reachable from the hotspot too, e.g. a bridge on a laptop joined to the same
+hotspot, with that URL saved for the hotspot entry.
 
 ## Controls
 - Touch: wake; pet = jump; the info lines at the bottom (reset time / battery / link) = next limit;
