@@ -20,6 +20,7 @@
 #include <WiFi.h>
 #include "esp_core_dump.h"
 #include "esp_sleep.h"
+#include "esp_wifi.h"
 #include "driver/gpio.h"
 
 #if __has_include("secrets.h")
@@ -293,8 +294,13 @@ static void applyJson(const char *json, uint8_t src) {
 }
 
 // ---------------------------------------------------------------- settings (NVS)
+// Saved Wi-Fi networks, most recently used first. The device joins the strongest one in range.
+struct WifiNet { String ssid, pass, url; };
+static const int MAX_NETS = 5;
 struct Settings {
-  String ssid, pass, url;
+  String ssid, pass, url;  // the network in use (or being tried); url is the bridge for it
+  WifiNet nets[MAX_NETS];
+  int nNets = 0;
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
@@ -312,30 +318,69 @@ static volatile bool wifiReconf = true;
 
 static void loadCfg() {
   prefs.begin("tamacode", true);
-  cfg.ssid = prefs.getString("ssid", "");
-  cfg.pass = prefs.getString("pass", "");
-  cfg.url = prefs.getString("url", "");
+  cfg.nNets = min((int)prefs.getUChar("nnet", 0), MAX_NETS);
+  for (int i = 0; i < cfg.nNets; i++) {
+    char k[8];
+    snprintf(k, sizeof k, "n%ds", i); cfg.nets[i].ssid = prefs.getString(k, "");
+    snprintf(k, sizeof k, "n%dp", i); cfg.nets[i].pass = prefs.getString(k, "");
+    snprintf(k, sizeof k, "n%du", i); cfg.nets[i].url = prefs.getString(k, "");
+  }
+  if (!prefs.isKey("nnet") && prefs.getString("ssid", "").length())  // single network saved by older firmware
+    cfg.nets[cfg.nNets++] = {prefs.getString("ssid", ""), prefs.getString("pass", ""), prefs.getString("url", "")};
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
   cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
 #ifdef WIFI_SSID
-  if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
+  if (!cfg.nNets) cfg.nets[cfg.nNets++] = {WIFI_SSID, WIFI_PASS, BRIDGE_URL};
 #endif
+  if (cfg.nNets) { cfg.ssid = cfg.nets[0].ssid; cfg.pass = cfg.nets[0].pass; cfg.url = cfg.nets[0].url; }
   if (cfg.bright >= 3) cfg.bright = 1;
   if (cfg.sleep >= N_SLEEP) cfg.sleep = 2;
 }
 static void saveCfg() {
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   prefs.begin("tamacode", false);
-  prefs.putString("ssid", cfg.ssid);
-  prefs.putString("pass", cfg.pass);
-  prefs.putString("url", cfg.url);
+  if (prefs.isKey("ssid")) { prefs.remove("ssid"); prefs.remove("pass"); prefs.remove("url"); }
+  for (int i = 0; i < MAX_NETS; i++) {
+    char k[8];
+    const char *suf = "spu";
+    for (int f = 0; f < 3; f++) {
+      snprintf(k, sizeof k, "n%d%c", i, suf[f]);
+      if (i < cfg.nNets) prefs.putString(k, f == 0 ? cfg.nets[i].ssid : f == 1 ? cfg.nets[i].pass : cfg.nets[i].url);
+      else if (prefs.isKey(k)) prefs.remove(k);
+    }
+  }
+  prefs.putUChar("nnet", cfg.nNets);
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
   prefs.putBool("vauto", cfg.voiceAuto);
   prefs.putUChar("pet", cfg.pet);
   prefs.end();
+  xSemaphoreGive(cfgMtx);
+}
+// Call with cfgMtx held.
+static int findNet(const String &ssid) {
+  for (int i = 0; i < cfg.nNets; i++) if (cfg.nets[i].ssid == ssid) return i;
+  return -1;
+}
+// Makes net i the one in use. A network saved without a bridge URL borrows another network's.
+static void useNet(int i) {
+  cfg.ssid = cfg.nets[i].ssid;
+  cfg.pass = cfg.nets[i].pass;
+  cfg.url = cfg.nets[i].url;
+  for (int j = 0; j < cfg.nNets && cfg.url.isEmpty(); j++) cfg.url = cfg.nets[j].url;
+}
+// Moves net i to the front (most recently used).
+static void netToFront(int i) {
+  WifiNet n = cfg.nets[i];
+  for (; i > 0; i--) cfg.nets[i] = cfg.nets[i - 1];
+  cfg.nets[0] = n;
+}
+static void removeNet(int i) {
+  for (; i < cfg.nNets - 1; i++) cfg.nets[i] = cfg.nets[i + 1];
+  cfg.nets[--cfg.nNets] = WifiNet();
 }
 
 // ---------------------------------------------------------------- screens
@@ -570,10 +615,11 @@ static void drawBars(const Data &d) {
 
 // Settings rows (touch targets share these rectangles).
 static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
+static volatile bool wifiNoneInRange = false;  // the last scan found no saved network
 static String wifiStatusLine() {
-  if (cfg.ssid.isEmpty()) return "not configured";
+  if (!cfg.nNets) return "not configured";
   if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
-  return "connecting...";
+  return wifiNoneInRange ? "no saved Wi-Fi here" : "connecting...";
 }
 static void drawSettings() {
   pt("SETTINGS", CX, 34, 2, P_WHITE);
@@ -591,7 +637,7 @@ static void drawSettings() {
   snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
   snprintf(rows[4], 32, "Send to: %s", sendToLabel);
   snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
-  snprintf(rows[6], 32, "Forget Wi-Fi");
+  snprintf(rows[6], 32, "Forget all Wi-Fi");
   snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
     int y = SET_Y0 + i * SET_PITCH;
@@ -599,15 +645,21 @@ static void drawSettings() {
     cv->fillRect(SET_X, y, 4, SET_H, i == SET_ROWS - 1 ? P_DIM : P_BLUE);
     pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
   }
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
-  if (ssid.length() > 14) ssid = ssid.substring(0, 14);
-  pt(("Wi-Fi " + ssid).c_str(), CX, 392, 2, P_DIM);
+  int saved = cfg.nNets;
+  xSemaphoreGive(cfgMtx);
+  unsigned maxLen = saved > 1 ? 10 : 14;  // the round panel is ~26 characters wide down here
+  if (ssid.length() > maxLen) ssid = ssid.substring(0, maxLen);
+  String info = "Wi-Fi " + ssid;
+  if (saved > 1) info += " (" + String(saved) + " saved)";
+  pt(info.c_str(), CX, 392, 2, P_DIM);
   pt(wifiStatusLine().c_str(), CX, 412, 2, P_DIM);
 }
 
 // ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
 static WebServer server(80);
-static bool portalOn = false;
+static volatile bool portalOn = false;
 static uint32_t portalSavedMs = 0;
 static char apName[24], apPass[12];
 static String scanOptions;
@@ -620,30 +672,66 @@ static void portalRoot() {
   String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>tamacode</title>"
                "<style>body{font:16px system-ui;background:#10131c;color:#dde;margin:0;padding:20px;max-width:420px}"
                "input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;font-size:16px;border-radius:8px;border:1px solid #345;background:#1b2030;color:#eef}"
-               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}small{color:#889}</style>"
+               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}h2{font-size:16px;margin-top:28px}small{color:#889}"
+               ".net{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #234}.net span{flex:1;overflow-wrap:anywhere}"
+               ".net button{width:auto;margin:0;padding:8px 12px;background:#5a2a34}</style>"
                "<h1>tamacode Wi-Fi setup</h1><form method=post action=/save>"
-               "<label>Wi-Fi name (SSID)</label><input name=ssid list=nets value='");
-  h += htmlEscape(cfg.ssid);
-  h += F("' required><datalist id=nets>");
+               "<label>Wi-Fi name (SSID)</label><input id=s name=ssid list=nets required><datalist id=nets>");
   h += scanOptions;
-  h += F("</datalist><label>Password</label><input name=pass type=password value=''><small>Leave empty to keep the saved password.</small>"
-         "<label style='display:block;margin-top:14px'>Bridge URL</label><input name=url value='");
+  h += F("</datalist><label>Password</label><input name=pass type=password value=''><small>For a saved network, leave empty to keep its password.</small>"
+         "<label style='display:block;margin-top:14px'>Bridge URL</label><input id=u name=url value=\"");
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   h += htmlEscape(cfg.url);
-  h += F("' placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts.</small>"
+  h += F("\" placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts. Empty: use another saved network's URL.</small>"
          "<button>Save</button></form>");
+  h += "<h2>Saved networks (" + String(cfg.nNets) + "/" + String(MAX_NETS) + ")</h2>";
+  if (!cfg.nNets) h += F("<small>None yet.</small>");
+  for (int i = 0; i < cfg.nNets; i++) {
+    String e = htmlEscape(cfg.nets[i].ssid);
+    h += "<form class=net method=post action=/forget data-u=\"" + htmlEscape(cfg.nets[i].url) + "\"><span>" + e +
+         "</span><input type=hidden name=ssid value=\"" + e + "\"><button>Forget</button></form>";
+  }
+  if (cfg.nNets >= MAX_NETS) h += F("<small>Full: saving a new network forgets the one used least recently.</small>");
+  xSemaphoreGive(cfgMtx);
+  // picking a saved network fills in its bridge URL
+  h += F("<script>s.oninput=()=>{for(const f of document.querySelectorAll('.net'))if(f.ssid.value==s.value)u.value=f.dataset.u}</script>");
   server.send(200, "text/html", h);
+}
+static void portalForget() {
+  String ssid = server.arg("ssid");
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int i = findNet(ssid);
+  if (i >= 0) {
+    removeNet(i);
+    if (ssid == cfg.ssid) { cfg.ssid = ""; cfg.pass = ""; cfg.url = ""; }
+  }
+  xSemaphoreGive(cfgMtx);
+  if (i >= 0) saveCfg();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+// Saves (or updates) a network and makes it the one to join next. An empty pass keeps a saved one.
+static void saveNet(const String &ssid, const String &pass, const String &url) {
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int i = findNet(ssid);
+  if (i < 0) {  // new: goes in front, dropping the least recently used one when full
+    if (cfg.nNets == MAX_NETS) cfg.nNets--;
+    i = cfg.nNets++;
+    cfg.nets[i] = {ssid, pass, url};
+  } else {
+    if (pass.length()) cfg.nets[i].pass = pass;
+    cfg.nets[i].url = url;
+  }
+  netToFront(i);
+  useNet(0);
+  xSemaphoreGive(cfgMtx);
+  saveCfg();
 }
 static void portalSave() {
   String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url");
   ssid.trim(); url.trim();
   if (ssid.isEmpty()) { server.send(400, "text/plain", "SSID required"); return; }
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  bool changed = ssid != cfg.ssid;
-  cfg.ssid = ssid;
-  if (pass.length() || changed) cfg.pass = pass;
-  cfg.url = url;
-  xSemaphoreGive(cfgMtx);
-  saveCfg();
+  saveNet(ssid, pass, url);  // joined when the portal closes
   server.send(200, "text/html", F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
                                   "<body style='font:18px system-ui;background:#10131c;color:#dde;padding:24px'>"
                                   "<h2>Saved.</h2>tamacode is connecting. You can close this page."));
@@ -664,6 +752,7 @@ static void startPortal() {
   WiFi.scanDelete();
   server.on("/", HTTP_GET, portalRoot);
   server.on("/save", HTTP_POST, portalSave);
+  server.on("/forget", HTTP_POST, portalForget);
   server.onNotFound(portalRoot);
   server.begin();
   portalOn = true;
@@ -1215,8 +1304,43 @@ static void setPower(Power p) {
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
 // ---------------------------------------------------------------- wifi poller
+static volatile bool netsDirty = false;  // the saved order changed: the loop saves it
+
+// Scans and joins the strongest saved network in range. With none in range it tries the saved ones in
+// turn (a hidden network never shows in a scan). Returns false when none was in range.
+// WiFi.disconnect() does nothing while a join is still in progress (it only acts once connected), and
+// a scan or a new join fails until that attempt ends, so stop it at the driver.
+static void staStop() {
+  esp_wifi_disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+}
+static bool joinBestNet() {
+  static int rr = 0;
+  WiFi.setAutoReconnect(false);  // or the library starts the old join again mid-scan
+  staStop();
+  int n = WiFi.scanNetworks();
+  if (n < 0) { vTaskDelay(pdMS_TO_TICKS(500)); n = WiFi.scanNetworks(); }
+  WiFi.setAutoReconnect(true);
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int best = -1, bestRssi = -1000;
+  for (int k = 0; k < n; k++) {
+    int i = findNet(WiFi.SSID(k));
+    if (i >= 0 && WiFi.RSSI(k) > bestRssi) { best = i; bestRssi = WiFi.RSSI(k); }
+  }
+  bool found = best >= 0;
+  if (!found && cfg.nNets) best = rr++ % cfg.nNets;
+  String ssid, pass;
+  if (best >= 0) { useNet(best); ssid = cfg.ssid; pass = cfg.pass; }
+  xSemaphoreGive(cfgMtx);
+  WiFi.scanDelete();
+  Serial.printf("wifi: scan saw %d networks, joining %s (%s)\n", n, ssid.c_str(), found ? "in range" : "none in range, trying in turn");
+  if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+  return found;
+}
+
 static void wifiTask(void *) {
-  uint32_t lastGet = 0;
+  uint32_t lastGet = 0, tryMs = 0, retryAfter = 12000;
+  bool wasUp = false;
   for (;;) {
     if (!wifiWanted) {  // screen off on battery: radio off
       if (!wifiIsOff) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); wifiIsOff = true; }
@@ -1224,16 +1348,38 @@ static void wifiTask(void *) {
       continue;
     }
     if (wifiIsOff) { WiFi.mode(WIFI_STA); wifiIsOff = false; wifiReconf = true; }
-    if (wifiReconf) {
+    if (wifiReconf) {  // first try the network used last, without a scan
       wifiReconf = false;
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      if (cfg.ssid.isEmpty() && cfg.nNets) useNet(0);
       String ssid = cfg.ssid, pass = cfg.pass;
       xSemaphoreGive(cfgMtx);
-      WiFi.disconnect();
+      staStop();
       if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
       lastGet = 0;
+      tryMs = millis();
+      retryAfter = 12000;
+      wifiNoneInRange = false;
     }
-    if (WiFi.status() == WL_CONNECTED && (lastGet == 0 || millis() - lastGet > 10000)) {
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (up) {
+      tryMs = millis();  // after a drop, the driver gets 12 s to rejoin before we look elsewhere
+      if (!wasUp) {
+        wifiNoneInRange = false;
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        int i = findNet(cfg.ssid);
+        if (i > 0) { netToFront(i); netsDirty = true; }
+        xSemaphoreGive(cfgMtx);
+      }
+    } else if (!portalOn && cfg.nNets && millis() - tryMs > retryAfter) {
+      bool found = joinBestNet();
+      wifiNoneInRange = !found;
+      retryAfter = found ? 12000 : 30000;
+      tryMs = millis();
+      lastGet = 0;
+    }
+    wasUp = up;
+    if (up && (lastGet == 0 || millis() - lastGet > 10000)) {
       lastGet = millis();
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
       String url = cfg.url;
@@ -1863,6 +2009,7 @@ static void settingsTap(int x, int y) {
       break;
     case 6:
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      while (cfg.nNets) removeNet(0);
       cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
       xSemaphoreGive(cfgMtx);
       saveCfg();
@@ -1881,6 +2028,7 @@ void loop() {
   uint32_t now = millis();
 
   if (portalOn) server.handleClient();
+  if (netsDirty) { netsDirty = false; saveCfg(); }
   if (portalSavedMs && now - portalSavedMs > 2500) { stopPortal(); screen = SETTINGS; dirty = true; portalSavedMs = 0; }
 
   // USB serial feed (dev mode): one JSON object per line.
@@ -1924,6 +2072,28 @@ void loop() {
         }
       }
       else if (line.startsWith("@@CRASH")) printCrash();
+      else if (line.startsWith("@@NETADD ")) {  // dev: "@@NETADD <ssid>\t<pass>\t<url>" saves and joins it
+        String a = line.substring(9);
+        int t1 = a.indexOf('\t'), t2 = t1 < 0 ? -1 : a.indexOf('\t', t1 + 1);
+        if (t1 > 0) {
+          saveNet(a.substring(0, t1), a.substring(t1 + 1, t2 < 0 ? a.length() : t2), t2 < 0 ? String() : a.substring(t2 + 1));
+          wifiReconf = true;
+        }
+      }
+      else if (line.startsWith("@@NETDEL ")) {  // dev: "@@NETDEL <ssid>" forgets it
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        int i = findNet(line.substring(9));
+        if (i >= 0) removeNet(i);
+        if (i >= 0 && cfg.ssid == line.substring(9)) { cfg.ssid = ""; wifiReconf = true; }
+        xSemaphoreGive(cfgMtx);
+        if (i >= 0) saveCfg();
+      }
+      else if (line.startsWith("@@NETS")) {  // dev: saved networks (no passwords) and the one in use
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        for (int i = 0; i < cfg.nNets; i++) Serial.printf("net %d: %s url=%s pass=%s\n", i, cfg.nets[i].ssid.c_str(), cfg.nets[i].url.length() ? "yes" : "-", cfg.nets[i].pass.length() ? "yes" : "-");
+        Serial.printf("net in use: %s, status %d, none in range %d\n", cfg.ssid.c_str(), (int)WiFi.status(), (int)wifiNoneInRange);
+        xSemaphoreGive(cfgMtx);
+      }
       else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
         int i = line.substring(6).toInt();
         if (petSelect(i)) { cfg.pet = i; saveCfg(); } else petSelect(cfg.pet);
