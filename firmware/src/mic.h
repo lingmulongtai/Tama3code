@@ -2,7 +2,9 @@
 #include <Arduino.h>
 
 // Onboard microphones (ES7210 ADC over I2S) -> mono 16 kHz int16 in PSRAM.
-bool micBegin();                 // init I2S + ES7210 (call once, after Wire.begin)
+bool micBegin();                 // init I2S + ES7210 (call once, after Wire.begin), then power them down
+bool micPower(bool on);          // ES7210 + I2S on/off (micStart turns them on; false if recording)
+bool micIsOn();
 bool micStart();                 // start capturing (clears the buffer); false if unavailable
 void micStop();                  // stop and wait for the capture task to finish
 bool micRecording();

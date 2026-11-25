@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <esp_partition.h>
+#include "miniz.h"  // the ROM's inflate (pet frames)
 
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
@@ -16,7 +17,13 @@
 #include <U8g2lib.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <WiFi.h>
+#include "esp_core_dump.h"
+#include "esp_sleep.h"
+#include "esp_wifi.h"
+#include "qrcode.h"  // esp_qrcode (bundled with the core)
+#include "driver/gpio.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
@@ -32,13 +39,16 @@ static Arduino_Canvas *cv;  // static layer (rings + text); the pet is blitted o
 static uint16_t *bg;        // == cv framebuffer
 
 static const int W = LCD_WIDTH, H = LCD_HEIGHT, CX = W / 2, CY = H / 2;
-// The sprite only uses x 26..165, y 4..203 of its 192x208 cell. Drawing just that part (scaled 3/2)
-// keeps the pet's screen rectangle small (faster pushes) and clear of the gauge ring.
-static const int PET_SX = 26, PET_SY = 4;
-static const int PET_RW = 210, PET_RH = 300;
+// The pet's screen rectangle, inside the gauge ring. Only the part of the 192x208 cell a pet actually
+// draws in (its bounding box, from the pack) is shown: scaled to fit, at most 3/2, and centred.
+static const int PET_RW = 260, PET_RH = 300;
 // The CO5300 takes windows that start on an even column/row and span an even count: keep both even.
-static const int PET_X = (CX - 144 + PET_SX * 3 / 2) & ~1, PET_Y = (CY - 156 + PET_SY * 3 / 2) & ~1;
-static uint16_t *petRect, *petBg;
+static const int PET_X = (CX - PET_RW / 2) & ~1, PET_Y = (CY - PET_RH / 2) & ~1;
+static int16_t petCol[PET_RW], petRow[PET_RH];  // source column / row for each screen one, -1 = empty
+// petStrip: a few rows of the pet, composed and pushed in turn (internal RAM, so composing stays fast;
+// a whole pet frame there took 126 KB and left Wi-Fi too little to run HTTP requests).
+static const int PET_STRIP = 24;
+static uint16_t *petStrip, *petBg;
 
 static const uint16_t C_BLACK = 0x0000, C_WHITE = 0xFFFF, C_TRACK = 0x2104, C_DIM = 0x8410;
 static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLUE = 0x041F;
@@ -54,32 +64,86 @@ static bool linkFresh() { return lastDataMs && millis() - lastDataMs < 15000; }
 // ---------------------------------------------------------------- pet blob
 enum PetState : uint8_t { IDLE, RUN_R, RUN_L, WAVE, JUMP, FAILED, WAITING, RUNNING, REVIEW, LOOK_R, LOOK_L, N_STATES };
 
+// The pet partition holds a pack of pets (tools/convert_pet.py): each frame is a zlib stream of 192x208
+// RGB565 pixels, inflated with the ROM's miniz into a PSRAM buffer when the shown frame changes.
 struct Pet {
   bool ok = false;
   uint16_t w = 0, h = 0, n = 0;
   uint16_t frames[16] = {};
-  const uint16_t *start[16] = {};
+  uint16_t first[16] = {};  // index of each state's first frame
+  uint16_t box[4] = {};     // drawn area of the cell: x, y, w, h
+  const uint8_t *block = nullptr;
+  const uint32_t *offs = nullptr;  // frame i is block[offs[i] .. offs[i + 1])
+  char name[24] = "";
 } pet;
+static const uint8_t *petPack = nullptr;
+static uint16_t petCount = 0;
+static uint16_t *petFrameBuf = nullptr;
+static tinfl_decompressor *petInfl = nullptr;
+static int petCached = -1;  // frame index held in petFrameBuf
 
-static bool petInit() {
+static bool petSelect(int i) {
+  pet.ok = false;
+  petCached = -1;
+  if (!petPack || i < 0 || i >= petCount || !petFrameBuf || !petInfl) return false;
+  uint32_t bo;
+  memcpy(&bo, petPack + 8 + 4 * i, 4);
+  const uint8_t *b = petPack + bo;
+  memcpy(pet.name, b, 24);
+  pet.name[23] = 0;
+  memcpy(&pet.w, b + 24, 2);
+  memcpy(&pet.h, b + 26, 2);
+  memcpy(&pet.n, b + 28, 2);
+  memcpy(pet.box, b + 30, 8);
+  if (pet.n == 0 || pet.n > 16 || pet.w != 192 || pet.h != 208) return false;
+  if (!pet.box[2] || !pet.box[3] || pet.box[0] + pet.box[2] > pet.w || pet.box[1] + pet.box[3] > pet.h) return false;
+  memset(pet.frames, 0, sizeof pet.frames);
+  int total = 0;
+  for (int k = 0; k < pet.n; k++) {
+    memcpy(&pet.frames[k], b + 38 + 2 * k, 2);
+    pet.first[k] = total;
+    total += pet.frames[k];
+  }
+  pet.block = b;
+  pet.offs = (const uint32_t *)(b + ((38 + 2 * pet.n + 3) & ~3));
+  // Scale (x256) so the drawn area fits the rectangle, never above 3/2; nearest-neighbour maps.
+  int sc = min(384, min(PET_RW * 256 / pet.box[2], PET_RH * 256 / pet.box[3]));
+  int dw = pet.box[2] * sc / 256, dh = pet.box[3] * sc / 256;
+  int ox = (PET_RW - dw) / 2, oy = (PET_RH - dh) / 2;
+  for (int x = 0; x < PET_RW; x++) petCol[x] = x >= ox && x < ox + dw ? pet.box[0] + (x - ox) * 256 / sc : -1;
+  for (int y = 0; y < PET_RH; y++) petRow[y] = y >= oy && y < oy + dh ? pet.box[1] + (y - oy) * 256 / sc : -1;
+  return pet.ok = pet.frames[0] > 0;
+}
+
+static bool petInit(int which) {
   const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "pet");
   if (!p) return false;
   const void *ptr = nullptr;
   esp_partition_mmap_handle_t handle;
   if (esp_partition_mmap(p, 0, p->size, ESP_PARTITION_MMAP_DATA, &ptr, &handle) != ESP_OK) return false;
   const uint8_t *b = (const uint8_t *)ptr;
-  if (memcmp(b, "PETB", 4) != 0) return false;
-  memcpy(&pet.w, b + 4, 2);
-  memcpy(&pet.h, b + 6, 2);
-  memcpy(&pet.n, b + 8, 2);
-  if (pet.n == 0 || pet.n > 16 || pet.w != 192 || pet.h != 208) return false;
-  size_t off = 10 + 2 * pet.n;
-  for (int i = 0; i < pet.n; i++) {
-    memcpy(&pet.frames[i], b + 10 + 2 * i, 2);
-    pet.start[i] = (const uint16_t *)(b + off);
-    off += (size_t)pet.frames[i] * pet.w * pet.h * 2;
+  if (memcmp(b, "PETP", 4) != 0) return false;
+  memcpy(&petCount, b + 6, 2);
+  petPack = b;
+  petFrameBuf = (uint16_t *)ps_malloc(192 * 208 * 2);
+  // internal RAM: inflating with its tables in PSRAM is several times slower
+  petInfl = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return petSelect(which < petCount ? which : 0) || petSelect(0);
+}
+
+// Pixels of one frame. A state the pet doesn't have (older atlases lack the look rows) shows idle.
+static const uint16_t *petFrame(int state, int frame) {
+  if (state >= pet.n || !pet.frames[state]) state = IDLE;
+  int idx = pet.first[state] + frame % pet.frames[state];
+  if (idx != petCached) {
+    size_t inLen = pet.offs[idx + 1] - pet.offs[idx], outLen = (size_t)pet.w * pet.h * 2;
+    tinfl_init(petInfl);
+    tinfl_status st = tinfl_decompress(petInfl, pet.block + pet.offs[idx], &inLen, (uint8_t *)petFrameBuf, (uint8_t *)petFrameBuf,
+                                       &outLen, TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (st != TINFL_STATUS_DONE) memset(petFrameBuf, 0, (size_t)pet.w * pet.h * 2);
+    petCached = idx;
   }
-  return off <= p->size;
+  return petFrameBuf;
 }
 
 // ---------------------------------------------------------------- shared data
@@ -232,11 +296,17 @@ static void applyJson(const char *json, uint8_t src) {
 }
 
 // ---------------------------------------------------------------- settings (NVS)
+// Saved Wi-Fi networks, most recently used first. The device joins the strongest one in range.
+struct WifiNet { String ssid, pass, url; };
+static const int MAX_NETS = 5;
 struct Settings {
-  String ssid, pass, url;
+  String ssid, pass, url;  // the network in use (or being tried); url is the bridge for it
+  WifiNet nets[MAX_NETS];
+  int nNets = 0;
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
+  uint8_t pet = 0;         // which pet of the pack
 };
 static Settings cfg;
 static SemaphoreHandle_t cfgMtx;
@@ -250,28 +320,69 @@ static volatile bool wifiReconf = true;
 
 static void loadCfg() {
   prefs.begin("tamacode", true);
-  cfg.ssid = prefs.getString("ssid", "");
-  cfg.pass = prefs.getString("pass", "");
-  cfg.url = prefs.getString("url", "");
+  cfg.nNets = min((int)prefs.getUChar("nnet", 0), MAX_NETS);
+  for (int i = 0; i < cfg.nNets; i++) {
+    char k[8];
+    snprintf(k, sizeof k, "n%ds", i); cfg.nets[i].ssid = prefs.getString(k, "");
+    snprintf(k, sizeof k, "n%dp", i); cfg.nets[i].pass = prefs.getString(k, "");
+    snprintf(k, sizeof k, "n%du", i); cfg.nets[i].url = prefs.getString(k, "");
+  }
+  if (!prefs.isKey("nnet") && prefs.getString("ssid", "").length())  // single network saved by older firmware
+    cfg.nets[cfg.nNets++] = {prefs.getString("ssid", ""), prefs.getString("pass", ""), prefs.getString("url", "")};
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
+  cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
 #ifdef WIFI_SSID
-  if (cfg.ssid.isEmpty()) { cfg.ssid = WIFI_SSID; cfg.pass = WIFI_PASS; cfg.url = BRIDGE_URL; }
+  if (!cfg.nNets) cfg.nets[cfg.nNets++] = {WIFI_SSID, WIFI_PASS, BRIDGE_URL};
 #endif
+  if (cfg.nNets) { cfg.ssid = cfg.nets[0].ssid; cfg.pass = cfg.nets[0].pass; cfg.url = cfg.nets[0].url; }
   if (cfg.bright >= 3) cfg.bright = 1;
   if (cfg.sleep >= N_SLEEP) cfg.sleep = 2;
 }
 static void saveCfg() {
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   prefs.begin("tamacode", false);
-  prefs.putString("ssid", cfg.ssid);
-  prefs.putString("pass", cfg.pass);
-  prefs.putString("url", cfg.url);
+  if (prefs.isKey("ssid")) { prefs.remove("ssid"); prefs.remove("pass"); prefs.remove("url"); }
+  for (int i = 0; i < MAX_NETS; i++) {
+    char k[8];
+    const char *suf = "spu";
+    for (int f = 0; f < 3; f++) {
+      snprintf(k, sizeof k, "n%d%c", i, suf[f]);
+      if (i < cfg.nNets) prefs.putString(k, f == 0 ? cfg.nets[i].ssid : f == 1 ? cfg.nets[i].pass : cfg.nets[i].url);
+      else if (prefs.isKey(k)) prefs.remove(k);
+    }
+  }
+  prefs.putUChar("nnet", cfg.nNets);
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
   prefs.putBool("vauto", cfg.voiceAuto);
+  prefs.putUChar("pet", cfg.pet);
   prefs.end();
+  xSemaphoreGive(cfgMtx);
+}
+// Call with cfgMtx held.
+static int findNet(const String &ssid) {
+  for (int i = 0; i < cfg.nNets; i++) if (cfg.nets[i].ssid == ssid) return i;
+  return -1;
+}
+// Makes net i the one in use. A network saved without a bridge URL borrows another network's.
+static void useNet(int i) {
+  cfg.ssid = cfg.nets[i].ssid;
+  cfg.pass = cfg.nets[i].pass;
+  cfg.url = cfg.nets[i].url;
+  for (int j = 0; j < cfg.nNets && cfg.url.isEmpty(); j++) cfg.url = cfg.nets[j].url;
+}
+// Moves net i to the front (most recently used).
+static void netToFront(int i) {
+  WifiNet n = cfg.nets[i];
+  for (; i > 0; i--) cfg.nets[i] = cfg.nets[i - 1];
+  cfg.nets[0] = n;
+}
+static void removeNet(int i) {
+  for (; i < cfg.nNets - 1; i++) cfg.nets[i] = cfg.nets[i + 1];
+  cfg.nets[--cfg.nNets] = WifiNet();
 }
 
 // ---------------------------------------------------------------- screens
@@ -320,7 +431,7 @@ static void toPanelOrder(uint16_t *dst, const uint16_t *src) {
     }
   }
 }
-static void composePet(bool be);
+static void composePet(bool be, uint16_t *dst, int stride, int y0, int y1);
 
 // Animated values (home gauge): displayed % moves toward the target, charge sweep on plug-in.
 static float dispLeft = 0;
@@ -505,11 +616,12 @@ static void drawBars(const Data &d) {
 }
 
 // Settings rows (touch targets share these rectangles).
-static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 7;
+static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
+static volatile bool wifiNoneInRange = false;  // the last scan found no saved network
 static String wifiStatusLine() {
-  if (cfg.ssid.isEmpty()) return "not configured";
+  if (!cfg.nNets) return "not configured";
   if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
-  return "connecting...";
+  return wifiNoneInRange ? "no saved Wi-Fi here" : "connecting...";
 }
 static void drawSettings() {
   pt("SETTINGS", CX, 34, 2, P_WHITE);
@@ -526,64 +638,171 @@ static void drawSettings() {
   snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
   snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
   snprintf(rows[4], 32, "Send to: %s", sendToLabel);
-  snprintf(rows[5], 32, "Forget Wi-Fi");
-  snprintf(rows[6], 32, "Back");
+  snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
+  snprintf(rows[6], 32, "Forget all Wi-Fi");
+  snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
     int y = SET_Y0 + i * SET_PITCH;
     cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
     cv->fillRect(SET_X, y, 4, SET_H, i == SET_ROWS - 1 ? P_DIM : P_BLUE);
     pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
   }
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
-  if (ssid.length() > 14) ssid = ssid.substring(0, 14);
-  pt(("Wi-Fi " + ssid).c_str(), CX, 358, 2, P_DIM);
-  pt(wifiStatusLine().c_str(), CX, 378, 2, P_DIM);
+  int saved = cfg.nNets;
+  xSemaphoreGive(cfgMtx);
+  unsigned maxLen = saved > 1 ? 10 : 14;  // the round panel is ~26 characters wide down here
+  if (ssid.length() > maxLen) ssid = ssid.substring(0, maxLen);
+  String info = "Wi-Fi " + ssid;
+  if (saved > 1) info += " (" + String(saved) + " saved)";
+  pt(info.c_str(), CX, 392, 2, P_DIM);
+  pt(wifiStatusLine().c_str(), CX, 412, 2, P_DIM);
 }
 
 // ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
 static WebServer server(80);
-static bool portalOn = false;
+static DNSServer dns;  // answers every name with the device, so the phone's sign-in sheet opens the form
+static volatile bool portalOn = false;
 static uint32_t portalSavedMs = 0;
 static char apName[24], apPass[12];
 static String scanOptions;
+
+// QR code of the device's own Wi-Fi: phone cameras offer to join it.
+static const int QR_MAX = 41;  // version 6
+static uint8_t qrMods[QR_MAX * QR_MAX];
+static int qrN = 0;
+static void qrKeep(esp_qrcode_handle_t q) {
+  int n = esp_qrcode_get_size(q);
+  if (n > QR_MAX) return;
+  for (int y = 0; y < n; y++)
+    for (int x = 0; x < n; x++) qrMods[y * n + x] = esp_qrcode_get_module(q, x, y);
+  qrN = n;
+}
+static void makeQr(const char *text) {
+  esp_qrcode_config_t c = {qrKeep, 6, ESP_QRCODE_ECC_LOW};
+  qrN = 0;
+  esp_qrcode_generate(&c, text);
+}
+// Dark modules on a white field with a 3-module quiet zone (cameras want dark-on-light).
+static int drawQr(int cx, int top, int scale) {
+  if (!qrN) return 0;
+  int side = (qrN + 6) * scale, x0 = cx - side / 2;
+  cv->fillRect(x0, top, side, side, 0xFFFF);
+  for (int y = 0; y < qrN; y++)
+    for (int x = 0; x < qrN; x++)
+      if (qrMods[y * qrN + x]) cv->fillRect(x0 + (x + 3) * scale, top + (y + 3) * scale, scale, scale, 0x0000);
+  return side;
+}
 
 static String htmlEscape(String s) {
   s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;"); s.replace("\"", "&quot;");
   return s;
 }
-static void portalRoot() {
+static String portalPage() {
   String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>tamacode</title>"
                "<style>body{font:16px system-ui;background:#10131c;color:#dde;margin:0;padding:20px;max-width:420px}"
                "input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;font-size:16px;border-radius:8px;border:1px solid #345;background:#1b2030;color:#eef}"
-               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}small{color:#889}</style>"
+               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}h2{font-size:16px;margin-top:28px}small{color:#889}"
+               ".net{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #234}.net span{flex:1;overflow-wrap:anywhere}"
+               ".net button{width:auto;margin:0;padding:8px 12px;background:#5a2a34}"
+               ".pick{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 12px;background:#1b2030;font-weight:400}"
+               ".pick b{float:right;color:#889;font-weight:400}</style>"
                "<h1>tamacode Wi-Fi setup</h1><form method=post action=/save>"
-               "<label>Wi-Fi name (SSID)</label><input name=ssid list=nets value='");
-  h += htmlEscape(cfg.ssid);
-  h += F("' required><datalist id=nets>");
-  h += scanOptions;
-  h += F("</datalist><label>Password</label><input name=pass type=password value=''><small>Leave empty to keep the saved password.</small>"
-         "<label style='display:block;margin-top:14px'>Bridge URL</label><input name=url value='");
+               "<label>Wi-Fi name (SSID)</label><input id=s name=ssid required autocapitalize=off autocorrect=off>"
+               "<small>Nearby (tap to pick):</small><div>");
+  h += scanOptions.length() ? scanOptions : String(F("<small> none found</small>"));
+  h += F("</div><small>Hotspot of this phone not listed? Type its name (iPhone: Settings > General > About > Name). "
+         "tamacode needs 2.4 GHz: on iPhone turn on Maximize Compatibility.</small>"
+         "<label style='display:block;margin-top:14px'>Password</label><input name=pass type=password value=''><small>For a saved network, leave empty to keep its password.</small>"
+         "<label style='display:block;margin-top:14px'>Bridge URL</label><input id=u name=url value=\"");
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
   h += htmlEscape(cfg.url);
-  h += F("' placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts.</small>"
-         "<button>Save</button></form>");
-  server.send(200, "text/html", h);
+  h += F("\" placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts. Empty: use another saved network's URL.</small>"
+         "<button>Save</button></form><form method=post action=/scan><button style='background:#2a3550'>Rescan nearby Wi-Fi</button></form>");
+  h += "<h2>Saved networks (" + String(cfg.nNets) + "/" + String(MAX_NETS) + ")</h2>";
+  if (!cfg.nNets) h += F("<small>None yet.</small>");
+  for (int i = 0; i < cfg.nNets; i++) {
+    String e = htmlEscape(cfg.nets[i].ssid);
+    h += "<form class=net method=post action=/forget data-u=\"" + htmlEscape(cfg.nets[i].url) + "\"><span>" + e +
+         "</span><input type=hidden name=ssid value=\"" + e + "\"><button>Forget</button></form>";
+  }
+  if (cfg.nNets >= MAX_NETS) h += F("<small>Full: saving a new network forgets the one used least recently.</small>");
+  xSemaphoreGive(cfgMtx);
+  // picking a saved network fills in its bridge URL
+  h += F("<script>s.oninput=()=>{for(const f of document.querySelectorAll('.net'))if(f.ssid.value==s.value)u.value=f.dataset.u};"
+         "for(const b of document.querySelectorAll('.pick'))b.onclick=()=>{s.value=b.dataset.s;s.oninput();document.querySelector('[name=pass]').focus()}</script>");
+  return h;
+}
+static void portalRoot() { server.send(200, "text/html", portalPage()); }
+static void portalForget() {
+  String ssid = server.arg("ssid");
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int i = findNet(ssid);
+  if (i >= 0) {
+    removeNet(i);
+    if (ssid == cfg.ssid) { cfg.ssid = ""; cfg.pass = ""; cfg.url = ""; }
+  }
+  xSemaphoreGive(cfgMtx);
+  if (i >= 0) saveCfg();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+// Saves (or updates) a network and makes it the one to join next. An empty pass keeps a saved one.
+static void saveNet(const String &ssid, const String &pass, const String &url) {
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int i = findNet(ssid);
+  if (i < 0) {  // new: goes in front, dropping the least recently used one when full
+    if (cfg.nNets == MAX_NETS) cfg.nNets--;
+    i = cfg.nNets++;
+    cfg.nets[i] = {ssid, pass, url};
+  } else {
+    if (pass.length()) cfg.nets[i].pass = pass;
+    cfg.nets[i].url = url;
+  }
+  netToFront(i);
+  useNet(0);
+  xSemaphoreGive(cfgMtx);
+  saveCfg();
 }
 static void portalSave() {
   String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url");
   ssid.trim(); url.trim();
   if (ssid.isEmpty()) { server.send(400, "text/plain", "SSID required"); return; }
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  bool changed = ssid != cfg.ssid;
-  cfg.ssid = ssid;
-  if (pass.length() || changed) cfg.pass = pass;
-  cfg.url = url;
-  xSemaphoreGive(cfgMtx);
-  saveCfg();
+  saveNet(ssid, pass, url);  // joined when the portal closes
   server.send(200, "text/html", F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
                                   "<body style='font:18px system-ui;background:#10131c;color:#dde;padding:24px'>"
                                   "<h2>Saved.</h2>tamacode is connecting. You can close this page."));
   portalSavedMs = millis();
 }
+
+// Nearby networks as tap targets, strongest first, each name once.
+static void scanNearby() {
+  int n = WiFi.scanNetworks();
+  if (n < 0) { delay(500); n = WiFi.scanNetworks(); }
+  scanOptions = "";
+  String seen = "\n";
+  for (int i = 0, shown = 0; i < n && shown < 15; i++) {
+    String id = WiFi.SSID(i);
+    if (id.isEmpty() || seen.indexOf("\n" + id + "\n") >= 0) continue;
+    seen += id + "\n";
+    int r = WiFi.RSSI(i), bars = r > -60 ? 3 : r > -72 ? 2 : 1;
+    String e = htmlEscape(id);
+    scanOptions += "<button type=button class=pick data-s=\"" + e + "\">" + e + "<b>" + String("|||").substring(0, bars) +
+                   (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " open" : "") + "</b></button>";
+    shown++;
+  }
+  WiFi.scanDelete();
+}
+static void portalScan() {
+  scanNearby();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+static void portalRedirect() {  // captive-portal probes (and any other URL) land on the form
+  server.sendHeader("Location", "http://192.168.4.1/");
+  server.send(302);
+}
+static int portalPhones = 0;
 
 static void startPortal() {
   if (portalOn) return;
@@ -591,24 +810,33 @@ static void startPortal() {
   WiFi.macAddress(mac);
   snprintf(apName, sizeof apName, "tamacode-%02X%02X", mac[4], mac[5]);
   snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  portalOn = true;  // first: the Wi-Fi task stops looking for networks
+  WiFi.setAutoReconnect(false);  // a join attempt hops channels and drops the phone off our AP
+  esp_wifi_disconnect();
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(apName, apPass);
-  int n = WiFi.scanNetworks();
-  scanOptions = "";
-  for (int i = 0; i < n && i < 20; i++) scanOptions += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
-  WiFi.scanDelete();
+  scanNearby();
+  char q[64];
+  snprintf(q, sizeof q, "WIFI:T:WPA;S:%s;P:%s;;", apName, apPass);
+  makeQr(q);
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(53, "*", WiFi.softAPIP());
   server.on("/", HTTP_GET, portalRoot);
   server.on("/save", HTTP_POST, portalSave);
-  server.onNotFound(portalRoot);
+  server.on("/forget", HTTP_POST, portalForget);
+  server.on("/scan", HTTP_POST, portalScan);
+  server.onNotFound(portalRedirect);
   server.begin();
-  portalOn = true;
   portalSavedMs = 0;
+  portalPhones = 0;
 }
 static void stopPortal() {
   if (!portalOn) return;
   server.stop();
+  dns.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   portalOn = false;
   wifiReconf = true;
 }
@@ -620,14 +848,21 @@ static void drawSetup() {
     pt("connecting...", CX, CY + 20, 2, P_DIM);
     return;
   }
-  pt("1. Join this Wi-Fi", CX, 100, 2, P_DIM);
-  pt(apName, CX, 128, 2, P_WHITE);
-  pt("password", CX, 164, 2, P_DIM);
-  pt(apPass, CX, 192, 3, P_BLUE);
-  pt("2. Open in browser", CX, 250, 2, P_DIM);
-  pt("192.168.4.1", CX, 278, 3, P_WHITE);
-  pt("3. Fill the form", CX, 330, 2, P_DIM);
-  pt("tap screen to cancel", CX, 392, 2, P_DIM);
+  if (portalPhones > 0) {  // a phone joined: the form is next
+    pt("Phone connected", CX, 150, 3, P_GREEN);
+    pt("The setup page opens", CX, 210, 2, P_WHITE);
+    pt("on the phone.", CX, 234, 2, P_WHITE);
+    pt("If not, open", CX, 280, 2, P_DIM);
+    pt("192.168.4.1", CX, 308, 3, P_WHITE);
+    pt("tap screen to cancel", CX, 392, 2, P_DIM);
+    return;
+  }
+  int side = drawQr(CX, 76, 6);
+  int y = 76 + side + 22;
+  pt("Scan with phone camera", CX, y, 2, P_WHITE);
+  pt(apName, CX, y + 30, 2, P_DIM);
+  pt((String("pass ") + apPass).c_str(), CX, y + 52, 2, P_DIM);
+  pt("tap to cancel", CX, y + 84, 2, P_DIM);
 }
 
 // ---------------------------------------------------------------- voice input
@@ -934,11 +1169,8 @@ static void drawStatic() {
   // Full flush: the layer and the current pet frame together so the pet never blinks out.
   bool withPet = pet.ok && screen == HOME;
   if (withPet) {
-    composePet(false);
-    for (int y = 0; y < PET_RH; y++) {
-      memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
-      memcpy(bg + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
-    }
+    for (int y = 0; y < PET_RH; y++) memcpy(petBg + y * PET_RW, bg + (PET_Y + y) * W + PET_X, PET_RW * 2);
+    composePet(false, bg + PET_Y * W + PET_X, W, 0, PET_RH);  // in place: each pixel reads its backdrop first
   }
   if (pageA) {  // into the mirror, then out of it (same speed as cv->flush, and the mirror stays exact)
     toPanelOrder(pageA, bg);
@@ -969,6 +1201,7 @@ static int lookIdx = -1;
 static uint32_t lookUntilMs = 0;
 static int lastLookDrawn = -1;
 static void lookAt(int x, int y) {
+  if (!pet.frames[LOOK_R] || !pet.frames[LOOK_L]) return;  // older atlases have no look rows
   float dx = x - CX, dy = y - (CY - 50);  // aim from about head height
   float a = atan2f(dx, -dy) * 180.0f / PI;
   if (a < 0) a += 360.0f;
@@ -981,16 +1214,18 @@ static void playOnce(PetState s) { curState = s; curFrame = 0; oneShot = true; n
 // be = big-endian output: the panel wants MSB first, and handing it pre-swapped pixels lets the QSPI
 // driver DMA them straight out instead of swapping every pixel on the CPU.
 static int petBob = 0;  // gentle vertical float while idle (pixels), so the pet moves between frames
-static void composePet(bool be) {
-  const uint16_t *src = pet.start[curState] + (size_t)curFrame * pet.w * pet.h;
-  for (int y = 0; y < PET_RH; y++) {
+// Rows [y0, y1) of the pet over the layer in bg, into dst (row y0 at dst, rows stride pixels apart).
+static void composePet(bool be, uint16_t *dst0, int stride, int y0, int y1) {
+  const uint16_t *src = petFrame(curState, curFrame);
+  for (int y = y0; y < y1; y++) {
     const uint16_t *back = bg + (PET_Y + y) * W + PET_X;
     int sy = y - petBob;
-    bool inside = sy >= 0 && sy < PET_RH;
-    const uint16_t *row = src + (PET_SY + (inside ? sy : 0) * 2 / 3) * pet.w + PET_SX;
-    uint16_t *dst = petRect + y * PET_RW;
+    int r = sy >= 0 && sy < PET_RH ? petRow[sy] : -1;
+    const uint16_t *row = src + (r < 0 ? 0 : r) * pet.w;
+    uint16_t *dst = dst0 + (y - y0) * stride;
     for (int x = 0; x < PET_RW; x++) {
-      uint16_t px = inside ? row[x * 2 / 3] : 0;
+      int c = petCol[x];
+      uint16_t px = r >= 0 && c >= 0 ? row[c] : 0;
       if (!px) px = back[x];
       dst[x] = be ? __builtin_bswap16(px) : px;
     }
@@ -1000,8 +1235,11 @@ static void composePet(bool be) {
 static void drawPetFrame() {
   if (!pet.ok || screen != HOME) return;
   uint32_t t0 = micros();
-  composePet(true);
-  gfx->draw16bitBeRGBBitmap(PET_X, PET_Y, petRect, PET_RW, PET_RH);
+  for (int y = 0; y < PET_RH; y += PET_STRIP) {
+    int y1 = min(PET_RH, y + PET_STRIP);
+    composePet(true, petStrip, PET_RW, y, y1);
+    gfx->draw16bitBeRGBBitmap(PET_X, PET_Y + y, petStrip, PET_RW, y1 - y);
+  }
   perfPetUs = micros() - t0;
 }
 
@@ -1084,6 +1322,37 @@ static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = nev
 static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o * 2 / 3; }
 static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
+// Screen off on battery ("low power"): touch is not polled (only the buttons wake us), Wi-Fi is switched
+// off, and the CPU light-sleeps between button checks. On USB power none of this happens: the serial
+// bridge needs the USB link, and touch may still wake the screen.
+// The CST9217's own sleep command is never used: on this board its reset line does not bring it back,
+// so it would stay deaf until the battery is disconnected. Left alone it idles in its own low-power scan.
+static volatile bool wifiWanted = true, wifiIsOff = false;
+static bool lowPower = false;
+static uint32_t napUntilMs = 0;       // dev: "@@NAP <s>" naps even on USB power until then
+static uint32_t napCount = 0, napGpio = 0;
+static void enterLowPower() {
+  if (lowPower) return;
+  lowPower = true;
+  wifiWanted = false;
+  micPower(false);
+}
+static void exitLowPower() {
+  if (!lowPower) return;
+  lowPower = false;
+  wifiWanted = true;
+}
+// One light sleep: back after 250 ms (to poll the PWR button through the PMIC) or at once on BOOT.
+static void nap() {
+  esp_sleep_enable_timer_wakeup(250 * 1000);
+  gpio_wakeup_enable((gpio_num_t)BOOT_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_light_sleep_start();
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) napGpio++;
+  gpio_wakeup_disable((gpio_num_t)BOOT_PIN);
+  napCount++;
+}
+
 // Panel power. Arduino_CO5300::displayOn/Off wrap SLPIN/SLPOUT with 240 ms of delays, and while
 // the panel sleeps it ignores pixel writes, so the old frame would come back on wake.
 //   off: brightness 0, DISPOFF, SLPIN
@@ -1107,7 +1376,7 @@ static void setPower(Power p) {
   if (p == power) return;
   if (p == SLEEP && slide.on) { slide.on = false; screen = slide.from; }  // panelOn redraws in full
   if (p == AWAKE && power == DIMMED) { dispLeft = 0; drawStatic(); }  // visible: draw 0% before brightening
-  if (power == SLEEP) panelOn();
+  if (power == SLEEP) { exitLowPower(); panelOn(); }
   power = p;
   if (p == AWAKE) applyBrightness();
   else if (p == DIMMED) gfx->setBrightness(BRIGHT_DIM);
@@ -1116,19 +1385,82 @@ static void setPower(Power p) {
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
 // ---------------------------------------------------------------- wifi poller
+static volatile bool netsDirty = false;  // the saved order changed: the loop saves it
+
+// Scans and joins the strongest saved network in range. With none in range it tries the saved ones in
+// turn (a hidden network never shows in a scan). Returns false when none was in range.
+// WiFi.disconnect() does nothing while a join is still in progress (it only acts once connected), and
+// a scan or a new join fails until that attempt ends, so stop it at the driver.
+static void staStop() {
+  esp_wifi_disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+}
+static bool joinBestNet() {
+  static int rr = 0;
+  WiFi.setAutoReconnect(false);  // or the library starts the old join again mid-scan
+  staStop();
+  int n = WiFi.scanNetworks();
+  if (n < 0) { vTaskDelay(pdMS_TO_TICKS(500)); n = WiFi.scanNetworks(); }
+  WiFi.setAutoReconnect(true);
+  xSemaphoreTake(cfgMtx, portMAX_DELAY);
+  int best = -1, bestRssi = -1000;
+  for (int k = 0; k < n; k++) {
+    int i = findNet(WiFi.SSID(k));
+    if (i >= 0 && WiFi.RSSI(k) > bestRssi) { best = i; bestRssi = WiFi.RSSI(k); }
+  }
+  bool found = best >= 0;
+  if (!found && cfg.nNets) best = rr++ % cfg.nNets;
+  String ssid, pass;
+  if (best >= 0) { useNet(best); ssid = cfg.ssid; pass = cfg.pass; }
+  xSemaphoreGive(cfgMtx);
+  WiFi.scanDelete();
+  Serial.printf("wifi: scan saw %d networks, joining %s (%s)\n", n, ssid.c_str(), found ? "in range" : "none in range, trying in turn");
+  if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+  return found;
+}
+
 static void wifiTask(void *) {
-  uint32_t lastGet = 0;
+  uint32_t lastGet = 0, tryMs = 0, retryAfter = 12000;
+  bool wasUp = false;
   for (;;) {
-    if (wifiReconf) {
+    if (!wifiWanted) {  // screen off on battery: radio off
+      if (!wifiIsOff) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); wifiIsOff = true; }
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    if (wifiIsOff) { WiFi.mode(WIFI_STA); wifiIsOff = false; wifiReconf = true; }
+    if (wifiReconf) {  // first try the network used last, without a scan
       wifiReconf = false;
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      if (cfg.ssid.isEmpty() && cfg.nNets) useNet(0);
       String ssid = cfg.ssid, pass = cfg.pass;
       xSemaphoreGive(cfgMtx);
-      WiFi.disconnect();
+      staStop();
       if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
       lastGet = 0;
+      tryMs = millis();
+      retryAfter = 12000;
+      wifiNoneInRange = false;
     }
-    if (WiFi.status() == WL_CONNECTED && (lastGet == 0 || millis() - lastGet > 10000)) {
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (up) {
+      tryMs = millis();  // after a drop, the driver gets 12 s to rejoin before we look elsewhere
+      if (!wasUp) {
+        wifiNoneInRange = false;
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        int i = findNet(cfg.ssid);
+        if (i > 0) { netToFront(i); netsDirty = true; }
+        xSemaphoreGive(cfgMtx);
+      }
+    } else if (!portalOn && cfg.nNets && millis() - tryMs > retryAfter) {
+      bool found = joinBestNet();
+      wifiNoneInRange = !found;
+      retryAfter = found ? 12000 : 30000;
+      tryMs = millis();
+      lastGet = 0;
+    }
+    wasUp = up;
+    if (up && (lastGet == 0 || millis() - lastGet > 10000)) {
       lastGet = millis();
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
       String url = cfg.url;
@@ -1207,6 +1539,8 @@ static void voiceUploadTask(void *) {
   size_t bytes = micSamples() * 2;
   const uint8_t *d = (const uint8_t *)micData();
   String url;
+  // Woken from sleep to talk: the radio may still be reconnecting.
+  for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) vTaskDelay(pdMS_TO_TICKS(100));
   if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
     if (voiceTo[0]) url += String("&to=") + voiceTo;
     HTTPClient http;
@@ -1473,9 +1807,27 @@ static void drawPrs(const Data &d) {
 }
 
 // ---------------------------------------------------------------- main
+// ---------------------------------------------------------------- crash report
+// Why the chip last restarted, plus the panic's task and backtrace from the core dump in flash
+// (decode with: xtensa-esp32s3-elf-addr2line -pfiaC -e .pio/build/amoled175/firmware.elf <addrs>).
+static void printCrash() {
+  static const char *R[] = {"unknown", "power-on", "ext", "sw", "panic", "int-wdt", "task-wdt", "wdt", "deepsleep", "brownout", "sdio", "usb", "jtag", "efuse", "pwr-glitch", "cpu-lockup"};
+  int r = (int)esp_reset_reason();
+  Serial.printf("@@CRASH reset=%s\n", r < (int)(sizeof R / sizeof *R) ? R[r] : "?");
+  esp_core_dump_summary_t *s = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
+  if (s && esp_core_dump_get_summary(s) == ESP_OK) {
+    Serial.printf("@@CRASH task=%s pc=0x%08lx cause=%lu vaddr=0x%08lx bt=", s->exc_task, (unsigned long)s->exc_pc,
+                  (unsigned long)s->ex_info.exc_cause, (unsigned long)s->ex_info.exc_vaddr);
+    for (int i = 0; i < (int)s->exc_bt_info.depth; i++) Serial.printf("0x%08lx ", (unsigned long)s->exc_bt_info.bt[i]);
+    Serial.printf("%s\n", s->exc_bt_info.corrupted ? "(corrupted)" : "");
+  } else Serial.println("@@CRASH no core dump");
+  free(s);
+}
+
 void setup() {
   Serial.setRxBufferSize(16384);  // JSON lines arrive while a frame is being drawn
   Serial.begin(115200);
+  printCrash();
   cfgMtx = xSemaphoreCreateMutex();
   loadCfg();
   pinMode(BOOT_PIN, INPUT_PULLUP);
@@ -1499,14 +1851,17 @@ void setup() {
   cv->setTextWrap(false);  // long text must never wrap back over other elements
   bg = cv->getFramebuffer();
   // internal RAM: the pet is composed and pushed every frame (PSRAM made that ~25 ms)
-  petRect = (uint16_t *)heap_caps_malloc(PET_RW * PET_RH * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!petRect) petRect = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
+  petStrip = (uint16_t *)heap_caps_malloc(PET_RW * PET_STRIP * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!petStrip) petStrip = (uint16_t *)ps_malloc(PET_RW * PET_STRIP * 2);
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   shown = (uint16_t *)ps_malloc(W * H * 2);
   bandBuf = (uint16_t *)malloc(W * 8 * 2);  // internal RAM: pushed with DMA
   pageA = (uint16_t *)ps_malloc(W * H * 2);  // page slides (pageA mirrors the panel)
   pageB = (uint16_t *)ps_malloc(W * H * 2);
   if (!pageA || !pageB) { free(pageA); free(pageB); pageA = pageB = nullptr; }
+  // Only the glass is ever converted into a page, but a sideways slide shows the neighbour page's
+  // corners inside the glass: they must be black, not what PSRAM held before a soft reset.
+  else { memset(pageA, 0, W * H * 2); memset(pageB, 0, W * H * 2); }
   initRows();
 
   touch.setPins(TP_RESET, TP_INT);
@@ -1514,8 +1869,8 @@ void setup() {
   touch.setMaxCoordinates(W, H);
   touch.setMirrorXY(true, true);
 
-  pet.ok = petInit();
-  Serial.printf("pet: %s\n", pet.ok ? "ok" : "missing (flash firmware/data/pet.bin to the 'pet' partition)");
+  petInit(cfg.pet);
+  Serial.printf("pet: %s (%u in pack)\n", pet.ok ? pet.name : "missing (flash firmware/data/pet.bin to the 'pet' partition)", (unsigned)petCount);
   lastActiveMs = millis();
   WiFi.mode(WIFI_STA);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 1, nullptr, 0);
@@ -1558,8 +1913,7 @@ static void prepareScreen(Screen to) {  // a screen entered by a swipe starts at
 static uint32_t perfCapUs = 0, perfRenderUs = 0;
 static void addPet(uint16_t *page) {  // the pet is drawn straight to the panel, not into the layer
   if (!pet.ok || screen != HOME) return;
-  composePet(true);
-  for (int y = 0; y < PET_RH; y++) memcpy(page + (PET_Y + y) * W + PET_X, petRect + y * PET_RW, PET_RW * 2);
+  composePet(true, page + PET_Y * W + PET_X, W, 0, PET_RH);
 }
 
 // One row [x0, x0 + w) of the slide frame where page A has moved by px.
@@ -1726,14 +2080,23 @@ static void settingsTap(int x, int y) {
     case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
     case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
     case 4: threadsReturn = SETTINGS; thrScroll = 0; screen = THREADS; break;
-    case 5:
+    case 5:  // next pet in the pack
+      if (petCount > 1) {
+        int i = petSelect((cfg.pet + 1) % petCount) ? (cfg.pet + 1) % petCount : 0;
+        if (i == 0) petSelect(0);
+        cfg.pet = i;
+        saveCfg();
+      }
+      break;
+    case 6:
       xSemaphoreTake(cfgMtx, portMAX_DELAY);
+      while (cfg.nNets) removeNet(0);
       cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
       xSemaphoreGive(cfgMtx);
       saveCfg();
       wifiReconf = true;
       break;
-    case 6: goHome(); return;
+    case 7: goHome(); return;
   }
   dirty = true;
 }
@@ -1745,7 +2108,13 @@ void loop() {
   static String line;
   uint32_t now = millis();
 
-  if (portalOn) server.handleClient();
+  if (portalOn) {
+    dns.processNextRequest();
+    server.handleClient();
+    int phones = WiFi.softAPgetStationNum();
+    if (phones != portalPhones) { portalPhones = phones; dirty = true; }
+  }
+  if (netsDirty) { netsDirty = false; saveCfg(); }
   if (portalSavedMs && now - portalSavedMs > 2500) { stopPortal(); screen = SETTINGS; dirty = true; portalSavedMs = 0; }
 
   // USB serial feed (dev mode): one JSON object per line.
@@ -1754,12 +2123,17 @@ void loop() {
     if (c == '\n') {
       if (line.length() && line[0] == '{') applyJson(line.c_str(), 1);
       else if (line.startsWith("@@RESEND ")) resendChunks(line.substring(9));
-      else if (line.startsWith("@@GO ")) {  // dev: "@@GO home|bars|settings|tlist|prs|detail <chat id>"
+      else if (line.startsWith("@@GO ")) {  // dev: "@@GO home|bars|settings|setup|tlist|prs|detail <chat id>"
         String a = line.substring(5);
         a.trim();
         wake();
         if (a.startsWith("detail ")) openDetail(a.substring(7).c_str(), "");
-        else { screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME; dirty = true; }
+        else if (a == "setup") { startPortal(); screen = SETUP; dirty = true; }
+        else {
+          if (screen == SETUP) stopPortal();
+          screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME;
+          dirty = true;
+        }
       } else if (line.startsWith("@@SHOT")) {  // dev: dump the static layer as raw RGB565 (no pet)
         Serial.printf("@@IMG %u %u\n", (unsigned)W, (unsigned)H);
         for (size_t o = 0; o < (size_t)W * H * 2; o += 4096) Serial.write((const uint8_t *)bg + o, min((size_t)4096, (size_t)W * H * 2 - o));
@@ -1788,6 +2162,42 @@ void loop() {
           slide.on = false; screen = slide.from; forceFullFlush = true; dirty = true;
         }
       }
+      else if (line.startsWith("@@CRASH")) printCrash();
+      else if (line.startsWith("@@NETADD ")) {  // dev: "@@NETADD <ssid>\t<pass>\t<url>" saves and joins it
+        String a = line.substring(9);
+        int t1 = a.indexOf('\t'), t2 = t1 < 0 ? -1 : a.indexOf('\t', t1 + 1);
+        if (t1 > 0) {
+          saveNet(a.substring(0, t1), a.substring(t1 + 1, t2 < 0 ? a.length() : t2), t2 < 0 ? String() : a.substring(t2 + 1));
+          wifiReconf = true;
+        }
+      }
+      else if (line.startsWith("@@NETDEL ")) {  // dev: "@@NETDEL <ssid>" forgets it
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        int i = findNet(line.substring(9));
+        if (i >= 0) removeNet(i);
+        if (i >= 0 && cfg.ssid == line.substring(9)) { cfg.ssid = ""; wifiReconf = true; }
+        xSemaphoreGive(cfgMtx);
+        if (i >= 0) saveCfg();
+      }
+      else if (line.startsWith("@@PORTAL")) Serial.printf("@@HTML %s\n@@ENDHTML\n", portalPage().c_str());  // dev: the setup page
+      else if (line.startsWith("@@NETS")) {  // dev: saved networks (no passwords) and the one in use
+        xSemaphoreTake(cfgMtx, portMAX_DELAY);
+        for (int i = 0; i < cfg.nNets; i++) Serial.printf("net %d: %s url=%s pass=%s\n", i, cfg.nets[i].ssid.c_str(), cfg.nets[i].url.length() ? "yes" : "-", cfg.nets[i].pass.length() ? "yes" : "-");
+        Serial.printf("net in use: %s, status %d, none in range %d\n", cfg.ssid.c_str(), (int)WiFi.status(), (int)wifiNoneInRange);
+        xSemaphoreGive(cfgMtx);
+      }
+      else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
+        int i = line.substring(6).toInt();
+        if (petSelect(i)) { cfg.pet = i; saveCfg(); } else petSelect(cfg.pet);
+        forceFullFlush = true; dirty = true;
+        Serial.printf("pet: %s\n", pet.name);
+      }
+      else if (line.startsWith("@@NAP ")) {  // dev: "@@NAP <s>": screen off and battery-style naps even on USB
+        napUntilMs = millis() + line.substring(6).toInt() * 1000UL;
+        napCount = napGpio = 0;
+        setPower(SLEEP);
+      }
+      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u, naps %lu (%lu by BOOT), wifi %d\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
@@ -1849,7 +2259,7 @@ void loop() {
   static float maxMove = 0, yAccum = 0;
   static bool tapValid = false;
   bool touching = false;
-  if (now - lastTouchMs > 20) {
+  if (!lowPower && now - lastTouchMs > 20) {
     lastTouchMs = now;
     touching = touch.getPoint(tx, ty, 1) > 0;
   } else touching = touchDown;  // between polls keep the previous state
@@ -1939,7 +2349,12 @@ void loop() {
 
   // BOOT button: short = next screen, hold = push-to-talk (voice capture is a TODO).
   bool boot = digitalRead(BOOT_PIN) == LOW;
-  if (boot && !bootDown) { bootDown = true; bootDownMs = now; }
+  if (boot && !bootDown) { bootDown = true; bootDownMs = now; micPower(true); }  // warm up in case it becomes a hold
+  { // the mic codec only runs around push-to-talk
+    static uint32_t micBusyMs = 0;
+    if (bootDown || micRecording()) micBusyMs = now;
+    else if (micIsOn() && now - micBusyMs > 3000) micPower(false);
+  }
   if (boot && bootDown && !pttHeld && vs == V_NONE && now - bootDownMs > 600) {
     wake();
     if (micStart()) {
@@ -2105,7 +2520,19 @@ void loop() {
     if (power != SLEEP && (detReqMs == 0 || now - detReqMs > 4000)) requestDetail();
   }
 
-  if (power == SLEEP) { delay(30); return; }
+  if (power == SLEEP) {
+    bool napDev = napUntilMs && (int32_t)(napUntilMs - now) > 0;
+    if (napUntilMs && !napDev) {
+      napUntilMs = 0;
+      wake();
+      Serial.printf("nap: %lu naps, %lu by BOOT\n", (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
+    } else if ((!vbusIn || napDev) && vs == V_NONE && !bootDown && !pttHeld) {
+      enterLowPower();
+      if (wifiIsOff) { nap(); return; }
+    }
+    delay(30);
+    return;
+  }
 
   // Home gauge eases toward the selected limit's value (also plays on boot and when switching provider).
   float target = 0;
@@ -2152,6 +2579,6 @@ void loop() {
     serialUploadPending = false;
     uploadSerialInline();
   }
-  stepAnimation(now, act);
+  if (power == AWAKE) stepAnimation(now, act);  // dimmed: the pet holds still
   delay(5);
 }

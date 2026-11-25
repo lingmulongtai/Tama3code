@@ -47,16 +47,34 @@ static bool es7210Init() {
   return r == ESP_OK;
 }
 
-bool micBegin() {
-  if (ready) return true;
-  buf = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
-  if (!buf) return false;
+// ES7210 + I2S on (true) or powered down (false). The codec and the I2S clocks are only needed while
+// recording, so they stay off otherwise (the BOOT press that starts push-to-talk turns them on).
+static bool hwOn = false;
+bool micPower(bool on) {
+  if (on == hwOn) return true;
+  if (!on) {
+    if (recording) return false;
+    es7210_adc_ctrl_state(AUDIO_HAL_CODEC_MODE_ENCODE, AUDIO_HAL_CTRL_STOP);
+    i2s.end();
+    hwOn = false;
+    return true;
+  }
   bool adc = es7210Init();
   micWriteReg(0x12, 0x02);  // TDM: all four ADC channels on SDOUT1
   i2s.setPins(9 /*BCLK*/, 45 /*WS*/, -1 /*DOUT*/, 10 /*DIN*/, MIC_MCLK_PIN);
   if (!i2s.begin(I2S_MODE_TDM, MIC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO,
                  I2S_TDM_SLOT0 | I2S_TDM_SLOT1 | I2S_TDM_SLOT2 | I2S_TDM_SLOT3)) return false;
-  ready = adc;
+  hwOn = adc;
+  return hwOn;
+}
+bool micIsOn() { return hwOn; }
+
+bool micBegin() {
+  if (ready) return true;
+  buf = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
+  if (!buf) return false;
+  ready = micPower(true);  // probe the hardware once, then rest until needed
+  micPower(false);
   return ready;
 }
 
@@ -84,7 +102,7 @@ static void captureTask(void *) {
 }
 
 bool micStart() {
-  if (!ready || recording) return false;
+  if (!ready || recording || !micPower(true)) return false;
   nSamples = 0;
   stopReq = false;
   recording = true;
