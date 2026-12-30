@@ -1,5 +1,5 @@
-// tamacode: Codex-pet desk companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
-// Shows AI usage limits (fed by the Mac-side bridge) as rings around an animated pet.
+// Tama3code: Codex-pet companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
+// Shows AI usage limits, chats, and PRs synced from GlassCode over BLE (or USB serial in dev).
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
@@ -8,26 +8,16 @@
 
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
-#define XPOWERS_CHIP_AXP2101
-#include "XPowersLib.h"
+#include "battery.h"
+#include "ble_link.h"
 #include "mic.h"
 #include "pin_config.h"
 
-#include <HTTPClient.h>
 #include <U8g2lib.h>
 #include <Preferences.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <WiFi.h>
 #include "esp_core_dump.h"
 #include "esp_sleep.h"
-#include "esp_wifi.h"
-#include "qrcode.h"  // esp_qrcode (bundled with the core)
 #include "driver/gpio.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"  // optional first-boot Wi-Fi defaults (gitignored)
-#endif
 
 // The UI keeps a few KB of state on the stack (Data snapshots); the default 8 KB loop stack overflowed.
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
@@ -55,11 +45,17 @@ static const uint16_t C_GREEN = 0x07E0, C_YELLOW = 0xFFE0, C_RED = 0xF800, C_BLU
 
 // ---------------------------------------------------------------- battery + link status
 static volatile uint32_t lastDataMs = 0;
-static volatile uint8_t dataSrc = 0;  // 1 = USB serial, 2 = Wi-Fi
+static volatile uint8_t dataSrc = 0;  // 1 = USB serial, 2 = BLE (GlassCode)
 static bool batPresent = false, batCharging = false, vbusIn = false;
 static int batPct = 0;
+static BatteryMonitor battMon;
 
-static bool linkFresh() { return lastDataMs && millis() - lastDataMs < 15000; }
+static bool linkFresh() {
+  if (!lastDataMs) return false;
+  uint32_t age = millis() - lastDataMs;
+  if (dataSrc == 2) return bleIsConnected() && age < 45000;
+  return age < 15000;
+}
 
 // ---------------------------------------------------------------- pet blob
 enum PetState : uint8_t { IDLE, RUN_R, RUN_L, WAVE, JUMP, FAILED, WAITING, RUNNING, REVIEW, LOOK_R, LOOK_L, N_STATES };
@@ -296,13 +292,7 @@ static void applyJson(const char *json, uint8_t src) {
 }
 
 // ---------------------------------------------------------------- settings (NVS)
-// Saved Wi-Fi networks, most recently used first. The device joins the strongest one in range.
-struct WifiNet { String ssid, pass, url; };
-static const int MAX_NETS = 5;
 struct Settings {
-  String ssid, pass, url;  // the network in use (or being tried); url is the bridge for it
-  WifiNet nets[MAX_NETS];
-  int nNets = 0;
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
@@ -316,73 +306,26 @@ static const char *BRIGHT_NAMES[] = {"low", "mid", "high"};
 static const uint16_t SLEEP_S[] = {5, 10, 15, 30, 60, 120, 300, 0};  // 0 = never
 static const char *SLEEP_NAMES[] = {"5s", "10s", "15s", "30s", "1m", "2m", "5m", "never"};
 static const int N_SLEEP = sizeof(SLEEP_S) / sizeof(SLEEP_S[0]);
-static volatile bool wifiReconf = true;
 
 static void loadCfg() {
   prefs.begin("tamacode", true);
-  cfg.nNets = min((int)prefs.getUChar("nnet", 0), MAX_NETS);
-  for (int i = 0; i < cfg.nNets; i++) {
-    char k[8];
-    snprintf(k, sizeof k, "n%ds", i); cfg.nets[i].ssid = prefs.getString(k, "");
-    snprintf(k, sizeof k, "n%dp", i); cfg.nets[i].pass = prefs.getString(k, "");
-    snprintf(k, sizeof k, "n%du", i); cfg.nets[i].url = prefs.getString(k, "");
-  }
-  if (!prefs.isKey("nnet") && prefs.getString("ssid", "").length())  // single network saved by older firmware
-    cfg.nets[cfg.nNets++] = {prefs.getString("ssid", ""), prefs.getString("pass", ""), prefs.getString("url", "")};
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
   cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
-#ifdef WIFI_SSID
-  if (!cfg.nNets) cfg.nets[cfg.nNets++] = {WIFI_SSID, WIFI_PASS, BRIDGE_URL};
-#endif
-  if (cfg.nNets) { cfg.ssid = cfg.nets[0].ssid; cfg.pass = cfg.nets[0].pass; cfg.url = cfg.nets[0].url; }
   if (cfg.bright >= 3) cfg.bright = 1;
   if (cfg.sleep >= N_SLEEP) cfg.sleep = 2;
 }
 static void saveCfg() {
   xSemaphoreTake(cfgMtx, portMAX_DELAY);
   prefs.begin("tamacode", false);
-  if (prefs.isKey("ssid")) { prefs.remove("ssid"); prefs.remove("pass"); prefs.remove("url"); }
-  for (int i = 0; i < MAX_NETS; i++) {
-    char k[8];
-    const char *suf = "spu";
-    for (int f = 0; f < 3; f++) {
-      snprintf(k, sizeof k, "n%d%c", i, suf[f]);
-      if (i < cfg.nNets) prefs.putString(k, f == 0 ? cfg.nets[i].ssid : f == 1 ? cfg.nets[i].pass : cfg.nets[i].url);
-      else if (prefs.isKey(k)) prefs.remove(k);
-    }
-  }
-  prefs.putUChar("nnet", cfg.nNets);
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
   prefs.putBool("vauto", cfg.voiceAuto);
   prefs.putUChar("pet", cfg.pet);
   prefs.end();
   xSemaphoreGive(cfgMtx);
-}
-// Call with cfgMtx held.
-static int findNet(const String &ssid) {
-  for (int i = 0; i < cfg.nNets; i++) if (cfg.nets[i].ssid == ssid) return i;
-  return -1;
-}
-// Makes net i the one in use. A network saved without a bridge URL borrows another network's.
-static void useNet(int i) {
-  cfg.ssid = cfg.nets[i].ssid;
-  cfg.pass = cfg.nets[i].pass;
-  cfg.url = cfg.nets[i].url;
-  for (int j = 0; j < cfg.nNets && cfg.url.isEmpty(); j++) cfg.url = cfg.nets[j].url;
-}
-// Moves net i to the front (most recently used).
-static void netToFront(int i) {
-  WifiNet n = cfg.nets[i];
-  for (; i > 0; i--) cfg.nets[i] = cfg.nets[i - 1];
-  cfg.nets[0] = n;
-}
-static void removeNet(int i) {
-  for (; i < cfg.nNets - 1; i++) cfg.nets[i] = cfg.nets[i + 1];
-  cfg.nets[--cfg.nNets] = WifiNet();
 }
 
 // ---------------------------------------------------------------- screens
@@ -541,8 +484,9 @@ static void drawStatus(int y) {
     pt(vbusIn ? "USB PWR" : "NO BATT", bx, y, 2, P_DIM, 0);
   }
   bool ok = linkFresh();
-  cv->fillRect(CX + 22, y + 3, 8, 8, ok ? P_GREEN : P_RED);
-  pt(!ok ? "no link" : dataSrc == 1 ? "USB" : "Wi-Fi", CX + 38, y, 2, P_DIM, 0);
+  bool btOnly = !ok && bleIsConnected();
+  cv->fillRect(CX + 22, y + 3, 8, 8, ok ? P_GREEN : btOnly ? P_BLUE : P_RED);
+  pt(ok ? (dataSrc == 1 ? "USB" : "BLE") : btOnly ? "BLE..." : "no link", CX + 38, y, 2, P_DIM, 0);
 }
 
 static void drawHome(const Data &d) {
@@ -550,7 +494,7 @@ static void drawHome(const Data &d) {
   bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
   if (d.n == 0 && !charging) {
     drawDial(0, false);
-    pt(d.ok ? "no limits" : "waiting for bridge", CX, 40, 2, P_DIM);
+    pt(d.ok ? "no limits" : bleIsConnected() ? "syncing GlassCode" : "pair in GlassCode", CX, 40, 2, P_DIM);
     drawStatus(412);
     return;
   }
@@ -617,11 +561,10 @@ static void drawBars(const Data &d) {
 
 // Settings rows (touch targets share these rectangles).
 static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
-static volatile bool wifiNoneInRange = false;  // the last scan found no saved network
-static String wifiStatusLine() {
-  if (!cfg.nNets) return "not configured";
-  if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
-  return wifiNoneInRange ? "no saved Wi-Fi here" : "connecting...";
+static String btStatusLine() {
+  if (bleIsSubscribed()) return String("GlassCode linked (MTU ") + String(bleMtu()) + ")";
+  if (bleIsConnected()) return "GlassCode connecting...";
+  return "waiting for GlassCode";
 }
 static void drawSettings() {
   pt("SETTINGS", CX, 34, 2, P_WHITE);
@@ -633,13 +576,13 @@ static void drawSettings() {
     portEXIT_CRITICAL(&dataMux);
   }
   char rows[SET_ROWS][32];
-  snprintf(rows[0], 32, "Wi-Fi setup");
+  snprintf(rows[0], 32, "Bluetooth setup");
   snprintf(rows[1], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
   snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
   snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
   snprintf(rows[4], 32, "Send to: %s", sendToLabel);
   snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
-  snprintf(rows[6], 32, "Forget all Wi-Fi");
+  snprintf(rows[6], 32, "Reset BT link");
   snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
     int y = SET_Y0 + i * SET_PITCH;
@@ -647,222 +590,39 @@ static void drawSettings() {
     cv->fillRect(SET_X, y, 4, SET_H, i == SET_ROWS - 1 ? P_DIM : P_BLUE);
     pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
   }
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  String ssid = cfg.ssid.isEmpty() ? String("-") : cfg.ssid;
-  int saved = cfg.nNets;
-  xSemaphoreGive(cfgMtx);
-  unsigned maxLen = saved > 1 ? 10 : 14;  // the round panel is ~26 characters wide down here
-  if (ssid.length() > maxLen) ssid = ssid.substring(0, maxLen);
-  String info = "Wi-Fi " + ssid;
-  if (saved > 1) info += " (" + String(saved) + " saved)";
-  pt(info.c_str(), CX, 392, 2, P_DIM);
-  pt(wifiStatusLine().c_str(), CX, 412, 2, P_DIM);
+  pt(bleDeviceName(), CX, 392, 2, P_DIM);
+  pt(btStatusLine().c_str(), CX, 412, 2, P_DIM);
 }
 
-// ---- Wi-Fi setup portal (phone joins the device's AP and fills a form)
-static WebServer server(80);
-static DNSServer dns;  // answers every name with the device, so the phone's sign-in sheet opens the form
-static volatile bool portalOn = false;
-static uint32_t portalSavedMs = 0;
-static char apName[24], apPass[12];
-static String scanOptions;
-
-// QR code of the device's own Wi-Fi: phone cameras offer to join it.
-static const int QR_MAX = 41;  // version 6
-static uint8_t qrMods[QR_MAX * QR_MAX];
-static int qrN = 0;
-static void qrKeep(esp_qrcode_handle_t q) {
-  int n = esp_qrcode_get_size(q);
-  if (n > QR_MAX) return;
-  for (int y = 0; y < n; y++)
-    for (int x = 0; x < n; x++) qrMods[y * n + x] = esp_qrcode_get_module(q, x, y);
-  qrN = n;
+// ---- Bluetooth pairing screen
+static void startBtSetup() {
+  bleSetAdvertisingEnabled(true);
+  bleSetPairingMode(true);
 }
-static void makeQr(const char *text) {
-  esp_qrcode_config_t c = {qrKeep, 6, ESP_QRCODE_ECC_LOW};
-  qrN = 0;
-  esp_qrcode_generate(&c, text);
-}
-// Dark modules on a white field with a 3-module quiet zone (cameras want dark-on-light).
-static int drawQr(int cx, int top, int scale) {
-  if (!qrN) return 0;
-  int side = (qrN + 6) * scale, x0 = cx - side / 2;
-  cv->fillRect(x0, top, side, side, 0xFFFF);
-  for (int y = 0; y < qrN; y++)
-    for (int x = 0; x < qrN; x++)
-      if (qrMods[y * qrN + x]) cv->fillRect(x0 + (x + 3) * scale, top + (y + 3) * scale, scale, scale, 0x0000);
-  return side;
-}
-
-static String htmlEscape(String s) {
-  s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;"); s.replace("\"", "&quot;");
-  return s;
-}
-static String portalPage() {
-  String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>tamacode</title>"
-               "<style>body{font:16px system-ui;background:#10131c;color:#dde;margin:0;padding:20px;max-width:420px}"
-               "input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;font-size:16px;border-radius:8px;border:1px solid #345;background:#1b2030;color:#eef}"
-               "button{background:#3a78c8;border:0;font-weight:700}h1{font-size:20px}h2{font-size:16px;margin-top:28px}small{color:#889}"
-               ".net{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #234}.net span{flex:1;overflow-wrap:anywhere}"
-               ".net button{width:auto;margin:0;padding:8px 12px;background:#5a2a34}"
-               ".pick{display:block;width:100%;text-align:left;margin:0 0 6px;padding:10px 12px;background:#1b2030;font-weight:400}"
-               ".pick b{float:right;color:#889;font-weight:400}</style>"
-               "<h1>tamacode Wi-Fi setup</h1><form method=post action=/save>"
-               "<label>Wi-Fi name (SSID)</label><input id=s name=ssid required autocapitalize=off autocorrect=off>"
-               "<small>Nearby (tap to pick):</small><div>");
-  h += scanOptions.length() ? scanOptions : String(F("<small> none found</small>"));
-  h += F("</div><small>Hotspot of this phone not listed? Type its name (iPhone: Settings > General > About > Name). "
-         "tamacode needs 2.4 GHz: on iPhone turn on Maximize Compatibility.</small>"
-         "<label style='display:block;margin-top:14px'>Password</label><input name=pass type=password value=''><small>For a saved network, leave empty to keep its password.</small>"
-         "<label style='display:block;margin-top:14px'>Bridge URL</label><input id=u name=url value=\"");
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  h += htmlEscape(cfg.url);
-  h += F("\" placeholder='http://192.168.0.10:8787/state?key=...'><small>The bridge prints this URL when it starts. Empty: use another saved network's URL.</small>"
-         "<button>Save</button></form><form method=post action=/scan><button style='background:#2a3550'>Rescan nearby Wi-Fi</button></form>");
-  h += "<h2>Saved networks (" + String(cfg.nNets) + "/" + String(MAX_NETS) + ")</h2>";
-  if (!cfg.nNets) h += F("<small>None yet.</small>");
-  for (int i = 0; i < cfg.nNets; i++) {
-    String e = htmlEscape(cfg.nets[i].ssid);
-    h += "<form class=net method=post action=/forget data-u=\"" + htmlEscape(cfg.nets[i].url) + "\"><span>" + e +
-         "</span><input type=hidden name=ssid value=\"" + e + "\"><button>Forget</button></form>";
-  }
-  if (cfg.nNets >= MAX_NETS) h += F("<small>Full: saving a new network forgets the one used least recently.</small>");
-  xSemaphoreGive(cfgMtx);
-  // picking a saved network fills in its bridge URL
-  h += F("<script>s.oninput=()=>{for(const f of document.querySelectorAll('.net'))if(f.ssid.value==s.value)u.value=f.dataset.u};"
-         "for(const b of document.querySelectorAll('.pick'))b.onclick=()=>{s.value=b.dataset.s;s.oninput();document.querySelector('[name=pass]').focus()}</script>");
-  return h;
-}
-static void portalRoot() { server.send(200, "text/html", portalPage()); }
-static void portalForget() {
-  String ssid = server.arg("ssid");
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  int i = findNet(ssid);
-  if (i >= 0) {
-    removeNet(i);
-    if (ssid == cfg.ssid) { cfg.ssid = ""; cfg.pass = ""; cfg.url = ""; }
-  }
-  xSemaphoreGive(cfgMtx);
-  if (i >= 0) saveCfg();
-  server.sendHeader("Location", "/");
-  server.send(303);
-}
-// Saves (or updates) a network and makes it the one to join next. An empty pass keeps a saved one.
-static void saveNet(const String &ssid, const String &pass, const String &url) {
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  int i = findNet(ssid);
-  if (i < 0) {  // new: goes in front, dropping the least recently used one when full
-    if (cfg.nNets == MAX_NETS) cfg.nNets--;
-    i = cfg.nNets++;
-    cfg.nets[i] = {ssid, pass, url};
-  } else {
-    if (pass.length()) cfg.nets[i].pass = pass;
-    cfg.nets[i].url = url;
-  }
-  netToFront(i);
-  useNet(0);
-  xSemaphoreGive(cfgMtx);
-  saveCfg();
-}
-static void portalSave() {
-  String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url");
-  ssid.trim(); url.trim();
-  if (ssid.isEmpty()) { server.send(400, "text/plain", "SSID required"); return; }
-  saveNet(ssid, pass, url);  // joined when the portal closes
-  server.send(200, "text/html", F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-                                  "<body style='font:18px system-ui;background:#10131c;color:#dde;padding:24px'>"
-                                  "<h2>Saved.</h2>tamacode is connecting. You can close this page."));
-  portalSavedMs = millis();
-}
-
-// Nearby networks as tap targets, strongest first, each name once.
-static void scanNearby() {
-  int n = WiFi.scanNetworks();
-  if (n < 0) { delay(500); n = WiFi.scanNetworks(); }
-  scanOptions = "";
-  String seen = "\n";
-  for (int i = 0, shown = 0; i < n && shown < 15; i++) {
-    String id = WiFi.SSID(i);
-    if (id.isEmpty() || seen.indexOf("\n" + id + "\n") >= 0) continue;
-    seen += id + "\n";
-    int r = WiFi.RSSI(i), bars = r > -60 ? 3 : r > -72 ? 2 : 1;
-    String e = htmlEscape(id);
-    scanOptions += "<button type=button class=pick data-s=\"" + e + "\">" + e + "<b>" + String("|||").substring(0, bars) +
-                   (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " open" : "") + "</b></button>";
-    shown++;
-  }
-  WiFi.scanDelete();
-}
-static void portalScan() {
-  scanNearby();
-  server.sendHeader("Location", "/");
-  server.send(303);
-}
-static void portalRedirect() {  // captive-portal probes (and any other URL) land on the form
-  server.sendHeader("Location", "http://192.168.4.1/");
-  server.send(302);
-}
-static int portalPhones = 0;
-
-static void startPortal() {
-  if (portalOn) return;
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  snprintf(apName, sizeof apName, "tamacode-%02X%02X", mac[4], mac[5]);
-  snprintf(apPass, sizeof apPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
-  portalOn = true;  // first: the Wi-Fi task stops looking for networks
-  WiFi.setAutoReconnect(false);  // a join attempt hops channels and drops the phone off our AP
-  esp_wifi_disconnect();
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(apName, apPass);
-  scanNearby();
-  char q[64];
-  snprintf(q, sizeof q, "WIFI:T:WPA;S:%s;P:%s;;", apName, apPass);
-  makeQr(q);
-  dns.setErrorReplyCode(DNSReplyCode::NoError);
-  dns.start(53, "*", WiFi.softAPIP());
-  server.on("/", HTTP_GET, portalRoot);
-  server.on("/save", HTTP_POST, portalSave);
-  server.on("/forget", HTTP_POST, portalForget);
-  server.on("/scan", HTTP_POST, portalScan);
-  server.onNotFound(portalRedirect);
-  server.begin();
-  portalSavedMs = 0;
-  portalPhones = 0;
-}
-static void stopPortal() {
-  if (!portalOn) return;
-  server.stop();
-  dns.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  portalOn = false;
-  wifiReconf = true;
+static void stopBtSetup() {
+  bleSetPairingMode(false);
 }
 
 static void drawSetup() {
-  pt("WI-FI SETUP", CX, 50, 2, P_WHITE);
-  if (portalSavedMs) {
-    pt("Saved!", CX, CY - 20, 3, P_GREEN);
-    pt("connecting...", CX, CY + 20, 2, P_DIM);
+  pt("BLUETOOTH", CX, 54, 2, P_WHITE);
+  if (bleIsSubscribed()) {
+    pt("Connected!", CX, 138, 3, P_GREEN);
+    pt(bleDeviceName(), CX, 192, 2, P_WHITE);
+    char mtuBuf[32];
+    snprintf(mtuBuf, sizeof mtuBuf, "MTU %u  RX %luB", (unsigned)bleMtu(), (unsigned long)bleRxBytes());
+    pt(mtuBuf, CX, 232, 2, P_DIM);
+    pt("Synced with GlassCode", CX, 286, 2, P_DIM);
+    pt("tap to return", CX, 388, 2, P_DIM);
     return;
   }
-  if (portalPhones > 0) {  // a phone joined: the form is next
-    pt("Phone connected", CX, 150, 3, P_GREEN);
-    pt("The setup page opens", CX, 210, 2, P_WHITE);
-    pt("on the phone.", CX, 234, 2, P_WHITE);
-    pt("If not, open", CX, 280, 2, P_DIM);
-    pt("192.168.4.1", CX, 308, 3, P_WHITE);
-    pt("tap screen to cancel", CX, 392, 2, P_DIM);
-    return;
-  }
-  int side = drawQr(CX, 76, 6);
-  int y = 76 + side + 22;
-  pt("Scan with phone camera", CX, y, 2, P_WHITE);
-  pt(apName, CX, y + 30, 2, P_DIM);
-  pt((String("pass ") + apPass).c_str(), CX, y + 52, 2, P_DIM);
-  pt("tap to cancel", CX, y + 84, 2, P_DIM);
+  pt("Open GlassCode app", CX, 126, 2, P_WHITE);
+  pt("Settings > Tama3code", CX, 156, 2, P_BLUE);
+  pt("and tap this device:", CX, 186, 2, P_DIM);
+  cv->fillRect(CX - 150, 224, 300, 48, P_TRACK);
+  cv->fillRect(CX - 150, 224, 4, 48, P_BLUE);
+  pt(bleDeviceName(), CX, 240, 2, P_WHITE);
+  pt(bleIsConnected() ? "Handshaking..." : "Advertising BLE...", CX, 300, 2, bleIsConnected() ? P_GREEN : P_DIM);
+  pt("tap screen to close", CX, 388, 2, P_DIM);
 }
 
 // ---------------------------------------------------------------- voice input
@@ -1322,25 +1082,26 @@ static uint32_t offAfterMs() { return SLEEP_S[cfg.sleep] * 1000UL; }  // 0 = nev
 static uint32_t dimAfterMs() { uint32_t o = offAfterMs(); return o > 20000 ? o - 10000 : o * 2 / 3; }
 static void applyBrightness() { gfx->setBrightness(BRIGHTS[cfg.bright]); }
 
-// Screen off on battery ("low power"): touch is not polled (only the buttons wake us), Wi-Fi is switched
-// off, and the CPU light-sleeps between button checks. On USB power none of this happens: the serial
-// bridge needs the USB link, and touch may still wake the screen.
+// Screen off on battery ("low power"): touch is not polled (only the buttons wake us), mic is off.
+// When BLE is connected to GlassCode we keep the radio alive so agent events ("waiting"/"done") can
+// wake the screen; when disconnected on battery we stop advertising and light-sleep between button checks.
 // The CST9217's own sleep command is never used: on this board its reset line does not bring it back,
 // so it would stay deaf until the battery is disconnected. Left alone it idles in its own low-power scan.
-static volatile bool wifiWanted = true, wifiIsOff = false;
 static bool lowPower = false;
 static uint32_t napUntilMs = 0;       // dev: "@@NAP <s>" naps even on USB power until then
 static uint32_t napCount = 0, napGpio = 0;
 static void enterLowPower() {
   if (lowPower) return;
   lowPower = true;
-  wifiWanted = false;
+  battMon.persistIfNeeded(true);
   micPower(false);
+  if (!bleIsConnected()) bleSetAdvertisingEnabled(false);
 }
 static void exitLowPower() {
   if (!lowPower) return;
   lowPower = false;
-  wifiWanted = true;
+  bleSetAdvertisingEnabled(true);
+  if (bleIsSubscribed()) bleSendLine("@@SYNC");
 }
 // One light sleep: back after 250 ms (to poll the PWR button through the PMIC) or at once on BOOT.
 static void nap() {
@@ -1384,118 +1145,15 @@ static void setPower(Power p) {
 }
 static void wake() { lastActiveMs = millis(); setPower(AWAKE); }
 
-// ---------------------------------------------------------------- wifi poller
-static volatile bool netsDirty = false;  // the saved order changed: the loop saves it
-
-// Scans and joins the strongest saved network in range. With none in range it tries the saved ones in
-// turn (a hidden network never shows in a scan). Returns false when none was in range.
-// WiFi.disconnect() does nothing while a join is still in progress (it only acts once connected), and
-// a scan or a new join fails until that attempt ends, so stop it at the driver.
-static void staStop() {
-  esp_wifi_disconnect();
-  vTaskDelay(pdMS_TO_TICKS(100));
-}
-static bool joinBestNet() {
-  static int rr = 0;
-  WiFi.setAutoReconnect(false);  // or the library starts the old join again mid-scan
-  staStop();
-  int n = WiFi.scanNetworks();
-  if (n < 0) { vTaskDelay(pdMS_TO_TICKS(500)); n = WiFi.scanNetworks(); }
-  WiFi.setAutoReconnect(true);
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  int best = -1, bestRssi = -1000;
-  for (int k = 0; k < n; k++) {
-    int i = findNet(WiFi.SSID(k));
-    if (i >= 0 && WiFi.RSSI(k) > bestRssi) { best = i; bestRssi = WiFi.RSSI(k); }
-  }
-  bool found = best >= 0;
-  if (!found && cfg.nNets) best = rr++ % cfg.nNets;
-  String ssid, pass;
-  if (best >= 0) { useNet(best); ssid = cfg.ssid; pass = cfg.pass; }
-  xSemaphoreGive(cfgMtx);
-  WiFi.scanDelete();
-  Serial.printf("wifi: scan saw %d networks, joining %s (%s)\n", n, ssid.c_str(), found ? "in range" : "none in range, trying in turn");
-  if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
-  return found;
-}
-
-static void wifiTask(void *) {
-  uint32_t lastGet = 0, tryMs = 0, retryAfter = 12000;
-  bool wasUp = false;
-  for (;;) {
-    if (!wifiWanted) {  // screen off on battery: radio off
-      if (!wifiIsOff) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); wifiIsOff = true; }
-      vTaskDelay(pdMS_TO_TICKS(100));
-      continue;
-    }
-    if (wifiIsOff) { WiFi.mode(WIFI_STA); wifiIsOff = false; wifiReconf = true; }
-    if (wifiReconf) {  // first try the network used last, without a scan
-      wifiReconf = false;
-      xSemaphoreTake(cfgMtx, portMAX_DELAY);
-      if (cfg.ssid.isEmpty() && cfg.nNets) useNet(0);
-      String ssid = cfg.ssid, pass = cfg.pass;
-      xSemaphoreGive(cfgMtx);
-      staStop();
-      if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
-      lastGet = 0;
-      tryMs = millis();
-      retryAfter = 12000;
-      wifiNoneInRange = false;
-    }
-    bool up = WiFi.status() == WL_CONNECTED;
-    if (up) {
-      tryMs = millis();  // after a drop, the driver gets 12 s to rejoin before we look elsewhere
-      if (!wasUp) {
-        wifiNoneInRange = false;
-        xSemaphoreTake(cfgMtx, portMAX_DELAY);
-        int i = findNet(cfg.ssid);
-        if (i > 0) { netToFront(i); netsDirty = true; }
-        xSemaphoreGive(cfgMtx);
-      }
-    } else if (!portalOn && cfg.nNets && millis() - tryMs > retryAfter) {
-      bool found = joinBestNet();
-      wifiNoneInRange = !found;
-      retryAfter = found ? 12000 : 30000;
-      tryMs = millis();
-      lastGet = 0;
-    }
-    wasUp = up;
-    if (up && (lastGet == 0 || millis() - lastGet > 10000)) {
-      lastGet = millis();
-      xSemaphoreTake(cfgMtx, portMAX_DELAY);
-      String url = cfg.url;
-      xSemaphoreGive(cfgMtx);
-      if (url.length()) {
-        HTTPClient http;
-        http.setTimeout(5000);
-        if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
-        http.end();
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(500));
-  }
-}
-
-// ---------------------------------------------------------------- voice transport
+// ---------------------------------------------------------------- transport (USB serial / BLE)
 static volatile bool vUpFailed = false;
 static char vUpErr[48];
 
-// USB is the transport while the bridge has been talking over it recently.
+// USB is the transport while the dev serial bridge has been talking over it recently.
 static bool useSerial() { return dataSrc == 1 && lastDataMs && millis() - lastDataMs < 60000; }
-static bool bridgeUrl(const char *path, uint32_t id, String &out, const char *sarg = nullptr) {
-  xSemaphoreTake(cfgMtx, portMAX_DELAY);
-  String u = cfg.url;
-  xSemaphoreGive(cfgMtx);
-  int i = u.indexOf("/state");
-  if (i < 0) return false;
-  out = u.substring(0, i) + path + u.substring(i + 6);
-  if (id) out += "&id=" + String(id);
-  if (sarg) out += String("&id=") + sarg;
-  return true;
-}
 
 // Serial uploads run inline on the main loop: written from another task, HWCDC lost ~1% of the bytes
-// (a 10 s dump from the loop arrives intact). Wi-Fi uploads use HTTP from a task.
+// (a 10 s dump from the loop arrives intact).
 static volatile bool serialUploadPending = false;
 static const size_t UP_CHUNK = 1024;
 static void sendChunk(uint32_t seq) {
@@ -1529,93 +1187,40 @@ static void resendChunks(const String &list) {
   Serial.printf("@@END %lu\n", (unsigned long)upChunks());
 }
 
-static void voiceUploadTask(void *);
 static void startVoiceUpload() {
-  if (useSerial()) serialUploadPending = true;  // done by the loop after this frame is drawn
-  else xTaskCreatePinnedToCore(voiceUploadTask, "vup", 6144, nullptr, 1, nullptr, 0);
-}
-
-static void voiceUploadTask(void *) {
-  size_t bytes = micSamples() * 2;
-  const uint8_t *d = (const uint8_t *)micData();
-  String url;
-  // Woken from sleep to talk: the radio may still be reconnecting.
-  for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) vTaskDelay(pdMS_TO_TICKS(100));
-  if (WiFi.status() == WL_CONNECTED && bridgeUrl("/voice", 0, url)) {
-    if (voiceTo[0]) url += String("&to=") + voiceTo;
-    HTTPClient http;
-    http.setTimeout(25000);
-    if (http.begin(url)) {
-      int code = http.POST((uint8_t *)d, bytes);
-      if (code == 200) applyJson(http.getString().c_str(), 2);
-      else { snprintf(vUpErr, sizeof vUpErr, "upload failed (%d)", code); vUpFailed = true; }
-      http.end();
-    } else { snprintf(vUpErr, sizeof vUpErr, "bad bridge URL"); vUpFailed = true; }
-  } else {
-    snprintf(vUpErr, sizeof vUpErr, "no link to bridge"); vUpFailed = true;
-  }
-  vTaskDelete(nullptr);
-}
-
-struct CtlJob { char kind[8]; uint32_t id; char arg[68]; };
-static void voiceCtlTask(void *arg) {
-  CtlJob job = *(CtlJob *)arg;
-  delete (CtlJob *)arg;
-  String url;
-  bool isTarget = !strcmp(job.kind, "TARGET");
   if (useSerial()) {
-    if (isTarget) Serial.printf("@@TARGET %s\n", job.arg);
-    else Serial.printf("@@%s %lu\n", job.kind, (unsigned long)job.id);
-  } else if (WiFi.status() == WL_CONNECTED &&
-             bridgeUrl(isTarget ? "/voice/target" : !strcmp(job.kind, "SEND") ? "/voice/send" : "/voice/cancel", isTarget ? 0 : job.id, url, isTarget ? job.arg : nullptr)) {
-    if (!strcmp(job.kind, "SEND") && job.arg[0]) url += String("&mode=") + job.arg;
-    HTTPClient http;
-    http.setTimeout(15000);
-    if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
-    http.end();
-  }
-  vTaskDelete(nullptr);
-}
-// Always called from the main loop: over USB the line is written right here (writes from other tasks
-// lost bytes); over Wi-Fi a small task does the HTTP request.
-static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
-  if (useSerial()) {
-    if (!strcmp(kind, "TARGET")) Serial.printf("@@TARGET %s\n", arg);
-    else if (arg && *arg) Serial.printf("@@%s %lu %s\n", kind, (unsigned long)id, arg);
-    else Serial.printf("@@%s %lu\n", kind, (unsigned long)id);
+    serialUploadPending = true;  // done by the loop after this frame is drawn
     return;
   }
-  CtlJob *j = new CtlJob;
-  strlcpy(j->kind, kind, sizeof j->kind);
-  j->id = id;
-  strlcpy(j->arg, arg, sizeof j->arg);
-  xTaskCreate(voiceCtlTask, "vctl", 6144, j, 1, nullptr);
+  // Phase 2 will stream IMA ADPCM audio over TAMA_BLE_AUDIO_UUID.
+  snprintf(vUpErr, sizeof vUpErr, bleIsSubscribed() ? "BLE voice: Phase 2" : "not linked to GlassCode");
+  vUpFailed = true;
 }
 
-// Chat detail: over USB the bridge answers "@@DETAIL <id>" with a {"detail": ...} line; over Wi-Fi a
-// small task GETs /thread. The detail view asks again every few seconds while it is open.
-static uint32_t detReqMs = 0;
-static volatile bool detBusy = false;
-static void detailTask(void *) {
-  char id[64];
-  strlcpy(id, detId, sizeof id);
-  String url;
-  if (WiFi.status() == WL_CONNECTED && bridgeUrl("/thread", 0, url, id)) {
-    HTTPClient http;
-    http.setTimeout(20000);
-    if (http.begin(url) && http.GET() == 200) applyJson(http.getString().c_str(), 2);
-    http.end();
+static void sendTransportLine(const char *line) {
+  if (useSerial()) {
+    Serial.println(line);
+  } else if (bleIsSubscribed()) {
+    bleSendLine(line);
   }
-  detBusy = false;
-  vTaskDelete(nullptr);
 }
+
+static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
+  char buf[96];
+  if (!strcmp(kind, "TARGET")) snprintf(buf, sizeof buf, "@@TARGET %s", arg ? arg : "latest");
+  else if (arg && *arg) snprintf(buf, sizeof buf, "@@%s %lu %s", kind, (unsigned long)id, arg);
+  else snprintf(buf, sizeof buf, "@@%s %lu", kind, (unsigned long)id);
+  sendTransportLine(buf);
+}
+
+// Chat detail: sends "@@DETAIL <id>" over USB or BLE; GlassCode/bridge answers with {"detail": ...}.
+static uint32_t detReqMs = 0;
 static void requestDetail() {
   detReqMs = millis();
   if (!detId[0]) return;
-  if (useSerial()) { Serial.printf("@@DETAIL %s\n", detId); return; }
-  if (detBusy || WiFi.status() != WL_CONNECTED) return;
-  detBusy = true;
-  if (xTaskCreate(detailTask, "det", 8192, nullptr, 1, nullptr) != pdPASS) detBusy = false;
+  char buf[80];
+  snprintf(buf, sizeof buf, "@@DETAIL %s", detId);
+  sendTransportLine(buf);
 }
 
 // ---- chat picker: choose which T3 chat voice messages go to
@@ -1836,12 +1441,11 @@ void setup() {
   pmuOk = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (pmuOk) {
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
-    pmu.enableBattVoltageMeasure();
-    pmu.enableVbusVoltageMeasure();
     pmu.setIrqLevelTime(XPOWERS_AXP2101_IRQ_TIME_1S);  // long press = 1 s (power-off stays at 6 s)
     pmu.clearIrqStatus();
     pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
   } else Serial.println("PMU not found");
+  battMon.begin(&pmu, pmuOk);
 
   Serial.printf("mic: %s\n", micBegin() ? "ok" : "FAILED");
   if (!gfx->begin()) Serial.println("gfx begin failed");
@@ -1872,8 +1476,7 @@ void setup() {
   petInit(cfg.pet);
   Serial.printf("pet: %s (%u in pack)\n", pet.ok ? pet.name : "missing (flash firmware/data/pet.bin to the 'pet' partition)", (unsigned)petCount);
   lastActiveMs = millis();
-  WiFi.mode(WIFI_STA);
-  xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 1, nullptr, 0);
+  bleInit();
 }
 
 static void goHome() { screen = HOME; dirty = true; }
@@ -2075,7 +1678,7 @@ static void settingsTap(int x, int y) {
   int row = (y - SET_Y0) / SET_PITCH;
   if (row < 0 || row >= SET_ROWS || (y - SET_Y0) % SET_PITCH > SET_H) return;
   switch (row) {
-    case 0: startPortal(); screen = SETUP; break;
+    case 0: startBtSetup(); screen = SETUP; break;
     case 1: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
     case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
     case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
@@ -2089,12 +1692,7 @@ static void settingsTap(int x, int y) {
       }
       break;
     case 6:
-      xSemaphoreTake(cfgMtx, portMAX_DELAY);
-      while (cfg.nNets) removeNet(0);
-      cfg.ssid = ""; cfg.pass = ""; cfg.url = "";
-      xSemaphoreGive(cfgMtx);
-      saveCfg();
-      wifiReconf = true;
+      bleResetLink();
       break;
     case 7: goHome(); return;
   }
@@ -2108,14 +1706,19 @@ void loop() {
   static String line;
   uint32_t now = millis();
 
-  if (portalOn) {
-    dns.processNextRequest();
-    server.handleClient();
-    int phones = WiFi.softAPgetStationNum();
-    if (phones != portalPhones) { portalPhones = phones; dirty = true; }
+  // BLE GATT feed from GlassCode (one JSON object or control line per '\n').
+  blePoll([](const String &msg) {
+    if (msg.length() && msg[0] == '{') applyJson(msg.c_str(), 2);
+    else if (msg == "@@PING") bleSendLine("@@PONG");
+    else if (msg == "@@WAKE") wake();
+  });
+  static bool prevBleConn = false, prevBleSub = false;
+  bool bleConn = bleIsConnected(), bleSub = bleIsSubscribed();
+  if (bleConn != prevBleConn || bleSub != prevBleSub) {
+    prevBleConn = bleConn;
+    prevBleSub = bleSub;
+    dirty = true;
   }
-  if (netsDirty) { netsDirty = false; saveCfg(); }
-  if (portalSavedMs && now - portalSavedMs > 2500) { stopPortal(); screen = SETTINGS; dirty = true; portalSavedMs = 0; }
 
   // USB serial feed (dev mode): one JSON object per line.
   while (Serial.available()) {
@@ -2128,9 +1731,9 @@ void loop() {
         a.trim();
         wake();
         if (a.startsWith("detail ")) openDetail(a.substring(7).c_str(), "");
-        else if (a == "setup") { startPortal(); screen = SETUP; dirty = true; }
+        else if (a == "setup") { startBtSetup(); screen = SETUP; dirty = true; }
         else {
-          if (screen == SETUP) stopPortal();
+          if (screen == SETUP) stopBtSetup();
           screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME;
           dirty = true;
         }
@@ -2163,29 +1766,8 @@ void loop() {
         }
       }
       else if (line.startsWith("@@CRASH")) printCrash();
-      else if (line.startsWith("@@NETADD ")) {  // dev: "@@NETADD <ssid>\t<pass>\t<url>" saves and joins it
-        String a = line.substring(9);
-        int t1 = a.indexOf('\t'), t2 = t1 < 0 ? -1 : a.indexOf('\t', t1 + 1);
-        if (t1 > 0) {
-          saveNet(a.substring(0, t1), a.substring(t1 + 1, t2 < 0 ? a.length() : t2), t2 < 0 ? String() : a.substring(t2 + 1));
-          wifiReconf = true;
-        }
-      }
-      else if (line.startsWith("@@NETDEL ")) {  // dev: "@@NETDEL <ssid>" forgets it
-        xSemaphoreTake(cfgMtx, portMAX_DELAY);
-        int i = findNet(line.substring(9));
-        if (i >= 0) removeNet(i);
-        if (i >= 0 && cfg.ssid == line.substring(9)) { cfg.ssid = ""; wifiReconf = true; }
-        xSemaphoreGive(cfgMtx);
-        if (i >= 0) saveCfg();
-      }
-      else if (line.startsWith("@@PORTAL")) Serial.printf("@@HTML %s\n@@ENDHTML\n", portalPage().c_str());  // dev: the setup page
-      else if (line.startsWith("@@NETS")) {  // dev: saved networks (no passwords) and the one in use
-        xSemaphoreTake(cfgMtx, portMAX_DELAY);
-        for (int i = 0; i < cfg.nNets; i++) Serial.printf("net %d: %s url=%s pass=%s\n", i, cfg.nets[i].ssid.c_str(), cfg.nets[i].url.length() ? "yes" : "-", cfg.nets[i].pass.length() ? "yes" : "-");
-        Serial.printf("net in use: %s, status %d, none in range %d\n", cfg.ssid.c_str(), (int)WiFi.status(), (int)wifiNoneInRange);
-        xSemaphoreGive(cfgMtx);
-      }
+      else if (line.startsWith("@@BAT")) battMon.printDebug();
+      else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
       else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
         int i = line.substring(6).toInt();
         if (petSelect(i)) { cfg.pet = i; saveCfg(); } else petSelect(cfg.pet);
@@ -2197,7 +1779,7 @@ void loop() {
         napCount = napGpio = 0;
         setPower(SLEEP);
       }
-      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u, naps %lu (%lu by BOOT), wifi %d\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
+      else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u, naps %lu (%lu by BOOT), ble %d\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned long)napCount, (unsigned long)napGpio, (int)bleIsConnected());
       else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
@@ -2280,7 +1862,7 @@ void loop() {
           if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
           else zone = 0;
         } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
-        else if (screen == SETUP) { stopPortal(); screen = SETTINGS; dirty = true; }
+        else if (screen == SETUP) { stopBtSetup(); screen = SETTINGS; dirty = true; }
         else if (screen == VOICE && vs == V_TEXT) {
           if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
           else {
@@ -2399,7 +1981,7 @@ void loop() {
         else if (screen == DETAIL) screen = TLIST;
         else if (screen == HOME) { screen = BARS; usagePage = 0; }
         else if (screen == BARS && usagePage + 1 < pages) usagePage++;
-        else { if (screen == SETUP) stopPortal(); screen = HOME; }
+        else { if (screen == SETUP) stopBtSetup(); screen = HOME; }
       }
     }
     dirty = true;
@@ -2421,12 +2003,12 @@ void loop() {
       if (e.longPress || e.shortPress || now - pwrHoldStart > 2500) pwrHolding = false;
       if (e.longPress) {
         wake();
-        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopBtSetup(); goHome(); }
         else { screen = SETTINGS; dirty = true; }
         pwrWokeMs = now;
       } else if (e.shortPress) {
         wake();
-        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopPortal(); goHome(); }
+        if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopBtSetup(); goHome(); }
         else if (vs == V_TEXT) { voiceCtl("CANCEL", vId); endVoice(); }
         else { pwrSleptMs = now; setPower(SLEEP); }
       }
@@ -2440,20 +2022,23 @@ void loop() {
     holdFrac = hf;
   }
 
-  // Battery / USB power (cheap I2C reads). Plugging in USB or starting to charge plays a short effect.
+  // Stabilized battery / USB power (OCV LUT + load compensation + median/EMA + monotonic filter).
   static uint32_t lastBatMs = 0;
   if (pmuOk && (lastBatMs == 0 || now - lastBatMs > 1000)) {
     lastBatMs = now ? now : 1;
     bool prevV = vbusIn, prevC = batCharging;
-    batPresent = pmu.isBatteryConnect();
-    batPct = batPresent ? pmu.getBatteryPercent() : 0;
-    batCharging = pmu.isCharging();
-    vbusIn = pmu.isVbusIn();
+    uint8_t dispLoad = power == SLEEP ? 0 : power == DIMMED ? 1 : (uint8_t)(cfg.bright + 1);
+    battMon.update(now, dispLoad, bleIsConnected() || bleIsAdvertising());
+    const BatteryStatus &bs = battMon.status();
+    batPresent = bs.present;
+    batPct = bs.percent;
+    batCharging = bs.charging;
+    vbusIn = bs.vbusIn;
     static bool first = true;
     if (!first && ((vbusIn && !prevV) || (batCharging && !prevC))) { chargeAnimMs = now ? now : 1; wake(); playOnce(JUMP); }
     first = false;
   }
-  uint32_t key = (batPresent << 0) | (batCharging << 1) | (vbusIn << 2) | (linkFresh() << 3) | ((uint32_t)dataSrc << 4) | ((uint32_t)(batPct & 0x7F) << 8);
+  uint32_t key = (batPresent << 0) | (batCharging << 1) | (vbusIn << 2) | (linkFresh() << 3) | ((uint32_t)dataSrc << 4) | ((uint32_t)bleIsConnected() << 6) | ((uint32_t)(batPct & 0x7F) << 8);
   static uint32_t statusKey = 0;
   if (key != statusKey) { statusKey = key; dirty = true; }
 
@@ -2525,12 +2110,14 @@ void loop() {
     if (napUntilMs && !napDev) {
       napUntilMs = 0;
       wake();
-      Serial.printf("nap: %lu naps, %lu by BOOT\n", (unsigned long)napCount, (unsigned long)napGpio, (int)WiFi.status());
+      Serial.printf("nap: %lu naps, %lu by BOOT, ble %d\n", (unsigned long)napCount, (unsigned long)napGpio, (int)bleIsConnected());
     } else if ((!vbusIn || napDev) && vs == V_NONE && !bootDown && !pttHeld) {
       enterLowPower();
-      if (wifiIsOff) { nap(); return; }
+      // Keep radio alive while connected to GlassCode so agent alerts wake the display;
+      // light-sleep only when disconnected to maximize battery life.
+      if (!bleIsConnected() && !bleIsAdvertising()) { nap(); return; }
     }
-    delay(30);
+    delay(40);
     return;
   }
 
