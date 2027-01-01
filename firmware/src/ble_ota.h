@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 #ifndef TAMA_FW_VERSION
-#define TAMA_FW_VERSION "0.2.1"
+#define TAMA_FW_VERSION "0.2.2"
 #endif
 
 #ifndef TAMA_HW_VARIANT

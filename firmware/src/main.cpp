@@ -165,10 +165,14 @@ struct Data {
   char vto[64] = "";
   char verr[64] = "";
   uint8_t vrun = 0;  // the chosen chat is working right now (steer / queue choice)
-  struct Thr { char id[64]; char title[112]; char env[16]; char proj[24]; char st[10]; uint8_t run; } thr[16];
+  struct Thr { char id[64]; char title[112]; char env[16]; char proj[24]; char st[10]; char age[10]; uint8_t run; } thr[16];
   uint8_t nThr = 0;
   char target[64] = "bot";  // chosen chat id on the bridge, "bot", "bot:<slug>", "latest", or "new"
   char targetName[40] = "Bot";
+  char model[64] = "auto";
+  char modelName[32] = "Auto";
+  struct Mdl { char id[64]; char label[28]; int8_t rem; } models[12];
+  uint8_t nMdl = 0;
   struct Pr { char repo[24]; uint16_t num; char title[184]; char chk[8]; uint8_t conflict, review; } prs[8];
   uint8_t nPr = 0;
 };
@@ -183,10 +187,12 @@ struct Detail {
   char branch[36] = "";
   char model[36] = "";
   char err[64] = "";
+  uint8_t more = 0;
+  uint16_t tot = 0;
   uint8_t n = 0;
-  uint8_t user[12];     // 1 = written by the user
-  uint16_t off[12];     // message i starts at text + off[i]
-  char text[4608] = "";
+  uint8_t user[36];     // 1 = written by the user
+  uint16_t off[36];     // message i starts at text + off[i]
+  char text[6144] = "";
 };
 static Detail det;
 static volatile uint32_t detVersion = 0;
@@ -215,9 +221,11 @@ static void applyDetail(JsonObject o) {
   u8cpy(t->branch, o["b"] | "", sizeof t->branch);
   u8cpy(t->model, o["md"] | "", sizeof t->model);
   u8cpy(t->err, o["err"] | "", sizeof t->err);
+  t->more = o["more"] | 0;
+  t->tot = o["tot"] | 0;
   size_t used = 0;
   for (JsonArray m : o["m"].as<JsonArray>()) {
-    if (t->n >= 12) break;
+    if (t->n >= 36) break;
     const char *x = m[1] | "";
     size_t room = sizeof t->text - used;
     if (room < 8) break;
@@ -277,6 +285,7 @@ static void applyJson(const char *json, uint8_t src) {
       u8cpy(d.thr[d.nThr].env, t["e"] | "", sizeof d.thr[0].env);
       u8cpy(d.thr[d.nThr].proj, t["p"] | "", sizeof d.thr[0].proj);
       u8cpy(d.thr[d.nThr].st, t["st"] | "", sizeof d.thr[0].st);
+      u8cpy(d.thr[d.nThr].age, t["ag"] | "", sizeof d.thr[0].age);
       d.thr[d.nThr].run = t["r"] | 0;
       d.nThr++;
     }
@@ -287,6 +296,23 @@ static void applyJson(const char *json, uint8_t src) {
     else if (!strcmp(d.target, "latest")) strlcpy(d.targetName, "Latest", sizeof d.targetName);
     else if (!strcmp(d.target, "new")) strlcpy(d.targetName, "New chat", sizeof d.targetName);
     else strlcpy(d.targetName, "Chat", sizeof d.targetName);
+  }
+  if (doc["model"].is<const char *>()) {
+    strlcpy(d.model, doc["model"] | "auto", sizeof d.model);
+    const char *mn = doc["mname"] | (const char *)nullptr;
+    if (mn && mn[0]) u8cpy(d.modelName, mn, sizeof d.modelName);
+    else if (!strcmp(d.model, "thread")) strlcpy(d.modelName, "Thread", sizeof d.modelName);
+    else strlcpy(d.modelName, "Auto", sizeof d.modelName);
+  }
+  if (doc["models"].is<JsonArray>()) {
+    d.nMdl = 0;
+    for (JsonObject m : doc["models"].as<JsonArray>()) {
+      if (d.nMdl >= 12) break;
+      strlcpy(d.models[d.nMdl].id, m["id"] | "", sizeof d.models[0].id);
+      u8cpy(d.models[d.nMdl].label, m["l"] | "", sizeof d.models[0].label);
+      d.models[d.nMdl].rem = m["r"].is<int>() ? (int8_t)(m["r"] | -1) : -1;
+      d.nMdl++;
+    }
   }
   if (doc["prs"].is<JsonArray>()) {
     d.nPr = 0;
@@ -361,9 +387,10 @@ static void saveCfg() {
 }
 
 // ---------------------------------------------------------------- screens
-enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS, TLIST, DETAIL, PRS, BATTERY };  // TLIST/DETAIL: chats, PRS: pull requests
+enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS, MODELS, TLIST, DETAIL, PRS, BATTERY };  // TLIST/DETAIL: chats, PRS: pull requests
 static Screen threadsReturn = SETTINGS;  // where the chat picker returns to
-static int thrScroll = 0;
+static int thrScroll = 0, mdlScroll = 0;
+static uint32_t manualSyncMs = 0;  // visual pulse after manual @@SYNC refresh
 static Screen screen = HOME;
 static int usagePage = 0;  // which page of usage bars
 static int sel = 0;        // item shown on the home page
@@ -604,7 +631,7 @@ static void drawBars(const Data &d) {
 }
 
 // Scrollable settings rows (touch targets share these rectangles; larger hit targets inside safe circle).
-static const int SET_X = 78, SET_W = 304, SET_H = 48, SET_Y0 = 86, SET_PITCH = 56, SET_VIS = 5, SET_ROWS = 9;
+static const int SET_X = 78, SET_W = 304, SET_H = 48, SET_Y0 = 86, SET_PITCH = 56, SET_VIS = 5, SET_ROWS = 11;
 static int setScroll = 0;
 static int maxSetScroll() {
   int vis = cfg.glassUi ? 4 : SET_VIS;
@@ -617,22 +644,33 @@ static String btStatusLine() {
 }
 static void formatSettingRow(int idx, const Data &d, char *out, size_t cap) {
   switch (idx) {
-    case 0: snprintf(out, cap, "Bluetooth setup"); break;
-    case 1: snprintf(out, cap, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel"); break;
-    case 2: {
+    case 0: snprintf(out, cap, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel"); break;
+    case 1: {
       char tn[18];
       snprintf(tn, sizeof tn, "%s", d.targetName[0] ? d.targetName : "Bot");
       snprintf(out, cap, "Send: %s", tn);
       break;
     }
+    case 2: {
+      char mn[18];
+      snprintf(mn, sizeof mn, "%s", d.modelName[0] ? d.modelName : "Auto");
+      snprintf(out, cap, "Model: %s", mn);
+      break;
+    }
     case 3: snprintf(out, cap, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve"); break;
-    case 4: snprintf(out, cap, "Sleep: %s", SLEEP_NAMES[cfg.sleep]); break;
-    case 5: snprintf(out, cap, "Bright: %s", BRIGHT_NAMES[cfg.bright]); break;
-    case 6:
+    case 4: {
+      bool syncing = manualSyncMs && millis() - manualSyncMs < 2000;
+      snprintf(out, cap, syncing ? "Syncing now..." : "Sync now");
+      break;
+    }
+    case 5: snprintf(out, cap, "Sleep: %s", SLEEP_NAMES[cfg.sleep]); break;
+    case 6: snprintf(out, cap, "Bright: %s", BRIGHT_NAMES[cfg.bright]); break;
+    case 7:
       if (cfg.glassUi) snprintf(out, cap, "Battery: %d%%", batPct);
       else snprintf(out, cap, "Pet: %s", pet.ok ? pet.name : "-");
       break;
-    case 7: snprintf(out, cap, "Reset BT link"); break;
+    case 8: snprintf(out, cap, "Bluetooth setup"); break;
+    case 9: snprintf(out, cap, "Reset BT link"); break;
     default: snprintf(out, cap, "Back"); break;
   }
 }
@@ -646,8 +684,9 @@ static void drawSettings(const Data &d) {
     char row[40];
     formatSettingRow(i, d, row, sizeof row);
     if (strlen(row) > 22) { row[21] = '.'; row[22] = 0; }
+    uint16_t edge = i == SET_ROWS - 1 ? P_DIM : i == 0 ? P_GREEN : (i == 1 || i == 2) ? P_ORANGE : P_BLUE;
     cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
-    cv->fillRect(SET_X, y, 5, SET_H, i == SET_ROWS - 1 ? P_DIM : i == 1 ? P_GREEN : P_BLUE);
+    cv->fillRect(SET_X, y, 5, SET_H, edge);
     pt(row, SET_X + 18, y + SET_H / 2 - 7, 2, P_WHITE, 0);
   }
   if (SET_ROWS > SET_VIS) {
@@ -1817,6 +1856,7 @@ static void drawPixelOta() {
 }
 
 static void drawThreads(const Data &d);
+static void drawModels(const Data &d);
 static void drawChatList(const Data &d);
 static void drawDetail();
 static void drawPrs(const Data &d);
@@ -1841,6 +1881,7 @@ static void renderLayer() {
       case SETUP: drawGlassSetup(); break;
       case VOICE: drawGlassVoice(); break;
       case THREADS: drawThreads(d); break;
+      case MODELS: drawModels(d); break;
       case TLIST: drawGlassChatList(d); break;
       case DETAIL: drawDetail(); break;
       case PRS: drawGlassPrs(d); break;
@@ -1855,6 +1896,7 @@ static void renderLayer() {
     case SETUP: drawSetup(); break;
     case VOICE: drawVoice(); break;
     case THREADS: drawThreads(d); break;
+    case MODELS: drawModels(d); break;
     case TLIST: drawChatList(d); break;
     case DETAIL: drawDetail(); break;
     case PRS: drawPrs(d); break;
@@ -1863,7 +1905,7 @@ static void renderLayer() {
 }
 
 static bool usesGlassFrame(Screen s) {
-  return cfg.glassUi && glassIsReady() && s != DETAIL && s != THREADS;
+  return cfg.glassUi && glassIsReady() && s != DETAIL && s != THREADS && s != MODELS;
 }
 
 static void pushPage(const uint16_t *page);
@@ -2237,14 +2279,23 @@ static void voiceCtl(const char *kind, uint32_t id, const char *arg = "") {
   sendTransportLine(buf);
 }
 
-// Chat detail: sends "@@DETAIL <id>" over USB or BLE; GlassCode/bridge answers with {"detail": ...}.
+// Chat detail: sends "@@DETAIL <id> [limit]" over USB or BLE; trine/bridge answers with {"detail": ...}.
 static uint32_t detReqMs = 0;
+static int detLimit = 12;
+static bool detLoadingOlder = false;
 static void requestDetail() {
   detReqMs = millis();
   if (!detId[0]) return;
-  char buf[80];
-  snprintf(buf, sizeof buf, "@@DETAIL %s", detId);
+  char buf[96];
+  if (detLimit > 12) snprintf(buf, sizeof buf, "@@DETAIL %s %d", detId, detLimit);
+  else snprintf(buf, sizeof buf, "@@DETAIL %s", detId);
   sendTransportLine(buf);
+}
+
+static void triggerManualSync() {
+  manualSyncMs = millis() ? millis() : 1;
+  sendTransportLine("@@SYNC");
+  dirty = true;
 }
 
 // ---- chat picker: choose which T3 chat / Bot voice messages go to
@@ -2326,6 +2377,85 @@ static void pickTap(int x, int y) {
   dirty = true;
 }
 
+// ---- model picker: choose which model runs Tama3code voice prompts
+static const int MDL_FIXED = 2;  // "auto", "thread"
+static int modelPickCount() { int n; portENTER_CRITICAL(&dataMux); n = data.nMdl + MDL_FIXED; portEXIT_CRITICAL(&dataMux); return n; }
+static int maxModelScroll() { int m = modelPickCount() - PICK_ROWS; return m > 0 ? m : 0; }
+
+static void drawModels(const Data &d) {
+  pt("MODEL", CX, 50, 2, P_WHITE);
+  int total = d.nMdl + MDL_FIXED;
+  if (mdlScroll > maxModelScroll()) mdlScroll = maxModelScroll();
+  for (int r = 0; r < PICK_ROWS; r++) {
+    int idx = mdlScroll + r;
+    if (idx >= total) break;
+    int y = PICK_Y0 + r * PICK_PITCH;
+    const Data::Mdl *m = idx >= MDL_FIXED ? &d.models[idx - MDL_FIXED] : nullptr;
+    bool selected = idx == 0 ? !strcmp(d.model, "auto")
+                  : idx == 1 ? !strcmp(d.model, "thread")
+                  : !strcmp(d.model, m->id);
+    cv->fillRect(PICK_X, y, PICK_W, PICK_H, P_TRACK);
+    cv->fillRect(PICK_X, y, 5, PICK_H, selected ? P_GREEN : idx == 0 ? P_ORANGE : P_BLUE);
+    char t[96];
+    if (idx == 0) {
+      snprintf(t, sizeof t, "Auto (Best headroom)");
+      jt(t, PICK_X + 14, y + 6, selected ? P_WHITE : P_DIM);
+      jt("余裕ある主力モデルを自動選択", PICK_X + 14, y + 26, P_DIM);
+    } else if (idx == 1) {
+      snprintf(t, sizeof t, "Thread default");
+      jt(t, PICK_X + 14, y + 6, selected ? P_WHITE : P_DIM);
+      jt("送信先の既定モデルを維持", PICK_X + 14, y + 26, P_DIM);
+    } else {
+      bool hasRem = m->rem >= 0;
+      fitLine(m->label[0] ? m->label : m->id, PICK_W - (hasRem ? 72 : 24), t, sizeof t);
+      jt(t, PICK_X + 14, y + 14, selected ? P_WHITE : P_DIM);
+      if (hasRem) {
+        char rb[12];
+        snprintf(rb, sizeof rb, "%d%%", (int)m->rem);
+        pt(rb, PICK_X + PICK_W - 10, y + 16, 2, leftColor((float)m->rem), 2);
+      }
+    }
+  }
+  if (total > PICK_ROWS) {
+    int th = PICK_ROWS * PICK_PITCH - 6;
+    cv->fillRect(PICK_X + PICK_W + 6, PICK_Y0, 4, th, P_TRACK);
+    int h = th * PICK_ROWS / total;
+    if (h < 12) h = 12;
+    cv->fillRect(PICK_X + PICK_W + 6, PICK_Y0 + (th - h) * mdlScroll / maxModelScroll(), 4, h, P_DIM);
+  }
+  pt("tap to choose", CX, 396, 2, P_DIM);
+}
+
+static void modelTap(int x, int y) {
+  if (x < PICK_X || x > PICK_X + PICK_W) return;
+  int row = (y - PICK_Y0) / PICK_PITCH;
+  if (y < PICK_Y0 || row < 0 || row >= PICK_ROWS || (y - PICK_Y0) % PICK_PITCH > PICK_H) return;
+  int idx = mdlScroll + row;
+  char id[68];
+  portENTER_CRITICAL(&dataMux);
+  if (idx <= 0) {
+    strlcpy(id, "auto", sizeof id);
+    strlcpy(data.modelName, "Auto", sizeof data.modelName);
+  } else if (idx == 1) {
+    strlcpy(id, "thread", sizeof id);
+    strlcpy(data.modelName, "Thread", sizeof data.modelName);
+  } else if (idx - MDL_FIXED < data.nMdl) {
+    strlcpy(id, data.models[idx - MDL_FIXED].id, sizeof id);
+    strlcpy(data.modelName, data.models[idx - MDL_FIXED].label, sizeof data.modelName);
+  } else {
+    id[0] = 0;
+  }
+  if (id[0]) strlcpy(data.model, id, sizeof data.model);
+  portEXIT_CRITICAL(&dataMux);
+  if (!id[0]) return;
+  char cmd[80];
+  snprintf(cmd, sizeof cmd, "@@MODEL %s", id);
+  sendTransportLine(cmd);
+  screen = SETTINGS;
+  forceFullFlush = true;
+  dirty = true;
+}
+
 // ---- chat list (swipe in from the right) -> one chat's recent messages
 static int listScroll = 0, prScroll = 0;
 static int maxScroll(int n, int rows) { return n > rows ? n - rows : 0; }
@@ -2342,7 +2472,11 @@ static bool runningSt(const char *s) {
 
 static const int CLIST_X = 78, CLIST_W = 304, CLIST_H = 50, CLIST_Y0 = 84, CLIST_PITCH = 56, CLIST_ROWS = 5;
 static void drawChatList(const Data &d) {
-  pt("CHATS", CX, 50, 2, P_WHITE);
+  bool syncing = manualSyncMs && millis() - manualSyncMs < 2000;
+  pt("CHATS", CX - 26, 50, 2, P_WHITE);
+  cv->fillRect(284, 45, 72, 26, P_TRACK);
+  cv->drawRect(284, 45, 72, 26, syncing ? P_GREEN : P_DIM);
+  pt(syncing ? "SYNC.." : "SYNC", 320, 51, 2, syncing ? P_GREEN : P_BLUE);
   if (!d.nThr) { pt(linkFresh() ? "no chats" : "no link", CX, CY - 7, 2, P_DIM); return; }
   if (listScroll > maxScroll(d.nThr, CLIST_ROWS)) listScroll = maxScroll(d.nThr, CLIST_ROWS);
   for (int r = 0; r < CLIST_ROWS; r++) {
@@ -2361,26 +2495,28 @@ static void drawChatList(const Data &d) {
     fitLine(th.title[0] ? th.title : "(untitled)", CLIST_W - 22 - badgeW, t, sizeof t);
     jt(t, CLIST_X + 14, y + 5, P_WHITE);
     if (badge[0]) jt(badge, CLIST_X + CLIST_W - badgeW - 4, y + 5, accent);
+    int ageW = th.age[0] ? (int)strlen(th.age) * 8 + 12 : 0;
     char meta[64] = "";
     if (th.env[0] && th.proj[0]) snprintf(meta, sizeof meta, "%s · %s", th.env, th.proj);
     else if (th.env[0]) snprintf(meta, sizeof meta, "%s", th.env);
     else if (th.proj[0]) snprintf(meta, sizeof meta, "%s", th.proj);
     if (meta[0]) {
       char mf[80];
-      fitLine(meta, CLIST_W - 24, mf, sizeof mf);
+      fitLine(meta, CLIST_W - 24 - ageW, mf, sizeof mf);
       jt(mf, CLIST_X + 14, y + 27, P_DIM);
     }
+    if (th.age[0]) pt(th.age, CLIST_X + CLIST_W - 8, y + 31, 1, P_DIM, 2);
   }
   drawScrollBar(CLIST_X + CLIST_W + 6, CLIST_Y0, CLIST_ROWS * CLIST_PITCH - 6, listScroll, d.nThr, CLIST_ROWS);
-  pt("tap to open", CX, 396, 2, P_DIM);
+  pt("tap / pull down to sync", CX, 396, 1, P_DIM);
 }
 
-static const int D_X = 78, D_W = 304, D_MAXL = 200;
+static const int D_X = 78, D_W = 304, D_MAXL = 320;
 static Detail detShown;  // the copy being drawn (loop only)
 static uint32_t detShownVer = 0;
 static char detTitleHint[112] = "";  // from the list, until the detail arrives
 static int dStart[D_MAXL], dLen[D_MAXL];
-static uint8_t dKind[D_MAXL];  // 0 agent, 1 user, 2 gap between messages
+static uint8_t dKind[D_MAXL];  // 0 agent, 1 user, 2 gap, 3 "load older" button row
 static int dN = 0, dScroll = 0;
 static bool detHasSubMeta() { return detShown.model[0] || detShown.branch[0]; }
 static int detVisibleRows() { return detHasSubMeta() ? 11 : 12; }
@@ -2388,26 +2524,49 @@ static int detBodyY() { return detHasSubMeta() ? 122 : 104; }
 static int maxDetScroll() { return maxScroll(dN, detVisibleRows()); }
 
 static void wrapDetail() {
-  bool atEnd = dN == 0 || dScroll >= maxDetScroll();  // follow new messages unless scrolled back
+  int prevN = dN;
+  bool atEnd = (dN == 0 || dScroll >= maxDetScroll()) && !detLoadingOlder;
   int n = 0;
+  if (detShown.more && detLimit < 36 && n < D_MAXL - 1) {
+    dStart[n] = 0; dLen[n] = 0; dKind[n] = 3; n++;
+  }
   for (int i = 0; i < detShown.n && n < D_MAXL - 1; i++) {
-    if (n) { dStart[n] = 0; dLen[n] = 0; dKind[n] = 2; n++; }
+    if (n && dKind[n - 1] != 3) { dStart[n] = 0; dLen[n] = 0; dKind[n] = 2; n++; }
     int k = wrapText(detShown.text + detShown.off[i], D_W - 10, dStart + n, dLen + n, D_MAXL - n);
     for (int j = 0; j < k; j++) { dStart[n + j] += detShown.off[i]; dKind[n + j] = detShown.user[i]; }
     n += k;
   }
   dN = n;
-  if (atEnd || dScroll > maxDetScroll()) dScroll = maxDetScroll();
+  if (detLoadingOlder) {
+    detLoadingOlder = false;
+    int added = dN - prevN;
+    dScroll = added > 0 ? constrain(added > 2 ? added - 2 : 0, 0, maxDetScroll()) : 0;
+  } else if (atEnd || dScroll > maxDetScroll()) {
+    dScroll = maxDetScroll();
+  }
+}
+
+static void loadOlderDetail() {
+  if (!detShown.more || detLimit >= 36 || detLoadingOlder) return;
+  detLoadingOlder = true;
+  detLimit += 12;
+  if (detLimit > 36) detLimit = 36;
+  requestDetail();
+  dirty = true;
 }
 
 static void openDetail(const char *id, const char *title) {
   strlcpy(detId, id, sizeof detId);
   u8cpy(detTitleHint, title, sizeof detTitleHint);
+  detLimit = 12;
+  detLoadingOlder = false;
   detShown.id[0] = 0;
   detShown.env[0] = 0;
   detShown.proj[0] = 0;
   detShown.branch[0] = 0;
   detShown.model[0] = 0;
+  detShown.more = 0;
+  detShown.tot = 0;
   detShownVer = detVersion - 1;  // pick up a cached copy of this chat at once
   dN = 0;
   dScroll = 0;
@@ -2421,6 +2580,15 @@ static const int GLIST_X = 114, GLIST_W = 238, GLIST_H = 46, GLIST_Y0 = 122, GLI
 static const int GPR_X = 114, GPR_W = 238, GPR_H = 46, GPR_Y0 = 122, GPR_PITCH = 52, GPR_ROWS = 4;
 
 static void chatListTap(int x, int y) {
+  // Header SYNC button hit test (Pixel & Glass)
+  if (!cfg.glassUi && y >= 40 && y <= 78 && x >= 276 && x <= 368) {
+    triggerManualSync();
+    return;
+  }
+  if (cfg.glassUi && y >= 86 && y <= 118 && x >= 260 && x <= 350) {
+    triggerManualSync();
+    return;
+  }
   int lx = cfg.glassUi ? GLIST_X : CLIST_X;
   int lw = cfg.glassUi ? GLIST_W : CLIST_W;
   int lh = cfg.glassUi ? GLIST_H : CLIST_H;
@@ -2437,6 +2605,14 @@ static void chatListTap(int x, int y) {
   if (ok) { strlcpy(id, data.thr[idx].id, sizeof id); strlcpy(title, data.thr[idx].title, sizeof title); }
   portEXIT_CRITICAL(&dataMux);
   if (ok) openDetail(id, title);
+}
+
+static void detailTap(int x, int y) {
+  if (dN <= 0 || dScroll != 0 || dKind[0] != 3) return;
+  int bodyY = detBodyY();
+  if (x >= D_X && x <= D_X + D_W && y >= bodyY - 4 && y <= bodyY + JP_LINE_H + 8) {
+    loadOlderDetail();
+  }
 }
 
 // Borderless full-circle chat detail view (no outer glass/gauge ring so messages have maximum room).
@@ -2497,6 +2673,12 @@ static void drawDetail() {
     int li = dScroll + r;
     if (li >= dN) break;
     int y = bodyY + r * JP_LINE_H;
+    if (dKind[li] == 3) {
+      cv->fillRect(D_X, y - 1, D_W, JP_LINE_H, P_TRACK);
+      cv->drawRect(D_X, y - 1, D_W, JP_LINE_H, detLoadingOlder ? P_GREEN : P_BLUE);
+      jtc(detLoadingOlder ? "過去の履歴を読み込み中..." : "↑ さらに上の履歴を読み込む", CX, y + 2, detLoadingOlder ? P_GREEN : P_BLUE);
+      continue;
+    }
     if (dKind[li] == 2) {
       cv->drawFastHLine(D_X + 12, y + JP_LINE_H / 2, D_W - 24, RGB565(18, 22, 30));
       continue;
@@ -2545,7 +2727,10 @@ static void drawPrs(const Data &d) {
 }
 
 static void drawGlassChatList(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 102, G_DIM, 1);
+  bool syncing = manualSyncMs && millis() - manualSyncMs < 2000;
+  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX - 28, 102, G_DIM, 1);
+  glassDrawPill(bg, 266, 86, 68, 24, 10, G_PILL, syncing ? G_MINT : G_BLUE, 170);
+  glassDrawTextCentered(bg, GLASS_FONT_SMALL, syncing ? "..." : "Sync", 300, 98, syncing ? G_MINT : G_WHITE);
   if (!d.nThr) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No chats" : "Offline", CX, CY, G_DIM);
     return;
@@ -2566,15 +2751,17 @@ static void drawGlassChatList(const Data &d) {
     fitLine(th.title[0] ? th.title : "(untitled)", GLIST_W - (th.run ? 72 : 28), t, sizeof t);
     jt(t, GLIST_X + 22, y + 4, G_WHITE);
     if (th.run) jt(isWait ? "待機" : "作業中", GLIST_X + GLIST_W - (isWait ? 38 : 50), y + 4, dotC);
+    int ageW = th.age[0] ? (int)strlen(th.age) * 8 + 10 : 0;
     char meta[56] = "";
     if (th.env[0] && th.proj[0]) snprintf(meta, sizeof meta, "%s · %s", th.env, th.proj);
     else if (th.env[0]) snprintf(meta, sizeof meta, "%s", th.env);
     else if (th.proj[0]) snprintf(meta, sizeof meta, "%s", th.proj);
     if (meta[0]) {
       char mf[64];
-      fitLine(meta, GLIST_W - 28, mf, sizeof mf);
+      fitLine(meta, GLIST_W - 28 - ageW, mf, sizeof mf);
       jt(mf, GLIST_X + 22, y + 24, G_DIM);
     }
+    if (th.age[0]) pt(th.age, GLIST_X + GLIST_W - 8, y + 28, 1, G_DIM, 2);
   }
   glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 348, G_DIM, 1);
 }
@@ -2961,6 +3148,7 @@ static void stepSlide() {
 static void scrollBy(int d) {
   if (screen == VOICE) { int v = vScroll + d; vScroll = v < 0 ? 0 : v > maxVoiceScroll() ? maxVoiceScroll() : v; }
   else if (screen == THREADS) { int v = thrScroll + d; thrScroll = v < 0 ? 0 : v > maxPickScroll() ? maxPickScroll() : v; }
+  else if (screen == MODELS) { int v = mdlScroll + d; mdlScroll = v < 0 ? 0 : v > maxModelScroll() ? maxModelScroll() : v; }
   else if (screen == SETTINGS) setScroll = constrain(setScroll + d, 0, maxSetScroll());
   else if (screen == DETAIL) dScroll = constrain(dScroll + d, 0, maxDetScroll());
   else if (screen == TLIST || screen == PRS) {
@@ -2988,23 +3176,28 @@ static void settingsTap(int x, int y) {
   int row = setScroll + visRow;
   if (row < 0 || row >= SET_ROWS) return;
   switch (row) {
-    case 0: startBtSetup(); screen = SETUP; break;
-    case 1:
+    case 0:
       cfg.glassUi = !cfg.glassUi;
       saveCfg();
       setScroll = constrain(setScroll, 0, maxSetScroll());
       forceFullFlush = true;
       break;
-    case 2:
+    case 1:
       threadsReturn = SETTINGS;
       thrScroll = 0;
       screen = THREADS;
       forceFullFlush = true;
       break;
+    case 2:
+      mdlScroll = 0;
+      screen = MODELS;
+      forceFullFlush = true;
+      break;
     case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
-    case 4: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
-    case 5: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
-    case 6:
+    case 4: triggerManualSync(); break;
+    case 5: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
+    case 6: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
+    case 7:
       if (cfg.glassUi) {
         screen = BATTERY;
       } else if (petCount > 1) {
@@ -3014,10 +3207,9 @@ static void settingsTap(int x, int y) {
         saveCfg();
       }
       break;
-    case 7:
-      bleResetLink();
-      break;
-    case 8: goHome(); return;
+    case 8: startBtSetup(); screen = SETUP; break;
+    case 9: bleResetLink(); break;
+    case 10: goHome(); return;
   }
   dirty = true;
 }
@@ -3329,7 +3521,7 @@ void loop() {
     }
     if (tapValid && !swiped && !slide.on) {
       int dx = tx[0] - startX, dy = ty[0] - startY, dir = 0;
-      bool isList = (screen == TLIST || screen == PRS || screen == DETAIL || screen == SETTINGS || screen == THREADS);
+      bool isList = (screen == TLIST || screen == PRS || screen == DETAIL || screen == SETTINGS || screen == THREADS || screen == MODELS);
       if (cfg.glassUi) {
         // High-sensitivity full-screen swipe (works from ANYWHERE on the round watch face!).
         const int GO = 10;
@@ -3361,7 +3553,7 @@ void loop() {
         dirty = true;
       }
     }
-    bool scrollable = (!cfg.glassUi && screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS || screen == SETTINGS;
+    bool scrollable = (!cfg.glassUi && screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == MODELS || screen == TLIST || screen == DETAIL || screen == PRS || screen == SETTINGS;
     if (scrollable && tapValid) {
       float dx = tx[0] - CX, dy = ty[0] - CY;
       if (gMode == 1 && dx * dx + dy * dy > 80.0f * 80.0f) {
@@ -3378,6 +3570,16 @@ void loop() {
         lastAng = a;
       } else if (gMode == 2) {
         yAccum += ty[0] - lastY;  // finger up = content up = scroll down
+        // Pull-to-refresh at top of chat list, or pull-down at top of detail to load older history.
+        if (screen == TLIST && listScroll == 0 && yAccum >= 64.0f && (!manualSyncMs || now - manualSyncMs > 1800)) {
+          triggerManualSync();
+          yAccum = 0;
+          tapValid = false;
+        } else if (screen == DETAIL && dScroll == 0 && detShown.more && yAccum >= 64.0f && !detLoadingOlder) {
+          loadOlderDetail();
+          yAccum = 0;
+          tapValid = false;
+        }
         const float PX_PER_LINE = (screen == DETAIL || screen == VOICE) ? 20.0f : 36.0f;
         while (yAccum <= -PX_PER_LINE) { scrollBy(1); yAccum += PX_PER_LINE; }
         while (yAccum >= PX_PER_LINE) { scrollBy(-1); yAccum -= PX_PER_LINE; }
@@ -3389,7 +3591,9 @@ void loop() {
     if (touchDown && tapValid && maxMove < 14) {  // a tap (released without moving)
       if (screen == SETTINGS) settingsTap(startX, startY);
       else if (screen == THREADS) pickTap(startX, startY);
+      else if (screen == MODELS) modelTap(startX, startY);
       else if (screen == TLIST) chatListTap(startX, startY);
+      else if (screen == DETAIL) detailTap(startX, startY);
       else if (screen == HOME && cfg.glassUi && startY >= 292 && startY <= 354 && abs(startX - CX) < 115) {
         if (glassFaceMode) { glassFaceMode = false; dirty = true; }  // tap bottom pill on face -> Usage Dial / Pair
         else { screen = BATTERY; dirty = true; }  // tap meta line on dial -> Battery screen
@@ -3493,6 +3697,7 @@ void loop() {
         portEXIT_CRITICAL(&dataMux);
         int pages = pageCount(n);
         if (screen == THREADS) { screen = threadsReturn; forceFullFlush = true; dirty = true; }
+        else if (screen == MODELS) { screen = SETTINGS; forceFullFlush = true; dirty = true; }
         else if (screen == DETAIL) { screen = TLIST; forceFullFlush = true; }
         else if (screen == HOME) { screen = BARS; usagePage = 0; }
         else if (screen == BARS && usagePage + 1 < pages) usagePage++;
@@ -3693,6 +3898,7 @@ void loop() {
   } else dispLeft = target;
   bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
   if (chargeAnimMs && !charging) { chargeAnimMs = 0; dirty = true; }
+  if (manualSyncMs && now - manualSyncMs >= 2000) { manualSyncMs = 0; dirty = true; }
 
   bool frameDue = now - lastDrawMs > 30;
   if (screen == HOME && (animating || charging) && frameDue) dirty = true;
