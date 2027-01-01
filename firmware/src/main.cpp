@@ -165,9 +165,10 @@ struct Data {
   char vto[64] = "";
   char verr[64] = "";
   uint8_t vrun = 0;  // the chosen chat is working right now (steer / queue choice)
-  struct Thr { char id[64]; char title[112]; uint8_t run; } thr[8];
+  struct Thr { char id[64]; char title[112]; char env[16]; char proj[24]; char st[10]; uint8_t run; } thr[16];
   uint8_t nThr = 0;
-  char target[64] = "latest";  // chosen chat id on the bridge, or "latest"
+  char target[64] = "bot";  // chosen chat id on the bridge, "bot", "bot:<slug>", "latest", or "new"
+  char targetName[40] = "Bot";
   struct Pr { char repo[24]; uint16_t num; char title[184]; char chk[8]; uint8_t conflict, review; } prs[8];
   uint8_t nPr = 0;
 };
@@ -177,6 +178,10 @@ struct Detail {
   char id[64] = "";
   char title[184] = "";
   char st[16] = "";
+  char env[20] = "";
+  char proj[28] = "";
+  char branch[36] = "";
+  char model[36] = "";
   char err[64] = "";
   uint8_t n = 0;
   uint8_t user[12];     // 1 = written by the user
@@ -205,6 +210,10 @@ static void applyDetail(JsonObject o) {
   u8cpy(t->id, o["id"] | "", sizeof t->id);
   u8cpy(t->title, o["t"] | "", sizeof t->title);
   u8cpy(t->st, o["st"] | "", sizeof t->st);
+  u8cpy(t->env, o["e"] | "", sizeof t->env);
+  u8cpy(t->proj, o["p"] | "", sizeof t->proj);
+  u8cpy(t->branch, o["b"] | "", sizeof t->branch);
+  u8cpy(t->model, o["md"] | "", sizeof t->model);
   u8cpy(t->err, o["err"] | "", sizeof t->err);
   size_t used = 0;
   for (JsonArray m : o["m"].as<JsonArray>()) {
@@ -262,13 +271,22 @@ static void applyJson(const char *json, uint8_t src) {
   if (doc["threads"].is<JsonArray>()) {
     d.nThr = 0;
     for (JsonObject t : doc["threads"].as<JsonArray>()) {
-      if (d.nThr >= 8) break;
+      if (d.nThr >= 16) break;
       strlcpy(d.thr[d.nThr].id, t["id"] | "", sizeof d.thr[0].id);
       u8cpy(d.thr[d.nThr].title, t["t"] | "", sizeof d.thr[0].title);
+      u8cpy(d.thr[d.nThr].env, t["e"] | "", sizeof d.thr[0].env);
+      u8cpy(d.thr[d.nThr].proj, t["p"] | "", sizeof d.thr[0].proj);
+      u8cpy(d.thr[d.nThr].st, t["st"] | "", sizeof d.thr[0].st);
       d.thr[d.nThr].run = t["r"] | 0;
       d.nThr++;
     }
-    strlcpy(d.target, doc["target"] | "latest", sizeof d.target);
+    strlcpy(d.target, doc["target"] | "bot", sizeof d.target);
+    const char *tn = doc["tname"] | (const char *)nullptr;
+    if (tn && tn[0]) u8cpy(d.targetName, tn, sizeof d.targetName);
+    else if (!strcmp(d.target, "bot") || !strncmp(d.target, "bot:", 4)) strlcpy(d.targetName, "Bot", sizeof d.targetName);
+    else if (!strcmp(d.target, "latest")) strlcpy(d.targetName, "Latest", sizeof d.targetName);
+    else if (!strcmp(d.target, "new")) strlcpy(d.targetName, "New chat", sizeof d.targetName);
+    else strlcpy(d.targetName, "Chat", sizeof d.targetName);
   }
   if (doc["prs"].is<JsonArray>()) {
     d.nPr = 0;
@@ -307,7 +325,7 @@ struct Settings {
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
-  bool glassUi = true;     // true: Liquid Glass minimal UI; false: classic Pixel pet UI
+  bool glassUi = false;    // false: classic Pixel pet UI (default); true: Liquid Glass minimal UI
   uint8_t pet = 0;         // which pet of the pack (Pixel theme only)
 };
 static Settings cfg;
@@ -324,7 +342,7 @@ static void loadCfg() {
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
-  cfg.glassUi = prefs.getBool("glass", true);
+  cfg.glassUi = prefs.getBool("glass", false);
   cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
   if (cfg.bright >= 3) cfg.bright = 1;
@@ -508,17 +526,17 @@ static void drawHome(const Data &d) {
   bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
   if (d.n == 0 && !charging) {
     drawDial(0, false);
-    pt(d.ok ? "no limits" : bleIsConnected() ? "syncing trine" : "pair in trine", CX, 40, 2, P_DIM);
-    drawStatus(412);
+    pt(d.ok ? "no limits" : bleIsConnected() ? "syncing trine" : "pair in trine", CX, 60, 2, P_DIM);
+    drawStatus(390);
     return;
   }
   if (charging) {  // plug-in effect: a blue sweep fills the ring, bolt + label
     float t = (now - chargeAnimMs) / (float)CHARGE_ANIM_MS;
     float f = t < 0.7f ? t / 0.7f : 1.0f;
     drawDial(f, true, P_BLUE);
-    drawBolt(CX - 18, 30, 6, P_BLUE);
-    pt("CHARGING", CX, 392, 2, P_BLUE);
-    drawStatus(412);
+    drawBolt(CX - 18, 48, 6, P_BLUE);
+    pt("CHARGING", CX, 368, 2, P_BLUE);
+    drawStatus(390);
     return;
   }
   sel %= d.n;
@@ -530,22 +548,24 @@ static void drawHome(const Data &d) {
 
   char nm[40], pc[12], rem[16], bot[32];
   fullName(a, nm, sizeof nm);
+  // Keep provider label strictly inside the circular gauge ring at y=52 (~172 px safe width -> 14 chars at 12 px).
+  if (strlen(nm) > 14) { nm[13] = '.'; nm[14] = 0; }
   if (na) snprintf(pc, sizeof pc, "--");
   else snprintf(pc, sizeof pc, "%d%%", (int)(dispLeft + 0.5f));
-  pt(nm, CX, 32, 2, P_DIM);
-  pt(pc, CX, 50, 4, na ? P_DIM : leftColor(dispLeft));
+  pt(nm, CX, 52, 2, P_DIM);
+  pt(pc, CX, 72, 4, na ? P_DIM : leftColor(dispLeft));
   if (na) snprintf(bot, sizeof bot, "unavailable");
   else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "resets in %s", rem); }
-  if (holdFrac >= 0) pt("HOLD: SETTINGS", CX, 392, 2, P_WHITE);
-  else pt(bot, CX, 392, 2, P_DIM);
-  drawStatus(412);
+  if (holdFrac >= 0) pt("HOLD: SETTINGS", CX, 368, 2, P_WHITE);
+  else pt(bot, CX, 368, 2, P_DIM);
+  drawStatus(390);
 
-  // pips: which limit is shown
+  // pips: which limit is shown (kept safely inside the lower gauge arc)
   int n = d.n > 8 ? 8 : d.n, gap = 12, x0 = CX - (n - 1) * gap / 2;
-  for (int i = 0; i < n; i++) cv->fillRect(x0 + i * gap - 3, 436, 6, 6, i == sel ? P_WHITE : P_TRACK);
+  for (int i = 0; i < n; i++) cv->fillRect(x0 + i * gap - 3, 412, 6, 6, i == sel ? P_WHITE : P_TRACK);
 }
 
-static const int ROWS_PER_PAGE = 6;
+static const int ROWS_PER_PAGE = 5;
 static int pageCount(int n) {
   int per = cfg.glassUi ? 4 : ROWS_PER_PAGE;
   return n <= 0 ? 1 : (n + per - 1) / per;
@@ -553,56 +573,92 @@ static int pageCount(int n) {
 
 static void drawBars(const Data &d) {
   const int BX = 93, SEGS = 20, SW = 12, GAP = 2, BH = 14, BW = SEGS * (SW + GAP) - GAP;
-  drawStatus(34);
+  drawStatus(50);
   if (d.n == 0) { pt("no data", CX, CY - 7, 2, P_DIM); return; }
+  int pages = pageCount(d.n);
+  if (usagePage >= pages) usagePage = pages - 1;
+  if (usagePage < 0) usagePage = 0;
   int first = usagePage * ROWS_PER_PAGE;
   for (int r = 0; r < ROWS_PER_PAGE && first + r < d.n; r++) {
     const Item &it = d.items[first + r];
-    int y = 76 + r * 54;
+    int y = 84 + r * 58;
     bool na = it.used < 0;
     float left = leftOf(it);
     char nm[40], pc[12], rem[24];
     fullName(it, nm, sizeof nm);
+    if (strlen(nm) > 18) { nm[17] = '.'; nm[18] = 0; }
     if (na) snprintf(pc, sizeof pc, "--");
     else snprintf(pc, sizeof pc, "%d%%", (int)(left + 0.5f));
     pt(nm, BX, y, 2, P_WHITE, 0);
     pt(pc, BX + BW, y, 2, na ? P_DIM : leftColor(left), 2);
-    segBar(BX, y + 18, SEGS, SW, GAP, BH, left, leftColor(left));
+    segBar(BX, y + 19, SEGS, SW, GAP, BH, left, leftColor(left));
     if (na) snprintf(rem, sizeof rem, "unavailable");
     else { char t[16]; remainOf(it, t, sizeof t); snprintf(rem, sizeof rem, "resets %s", t); }
-    pt(rem, BX + BW, y + 36, 2, P_DIM, 2);
+    pt(rem, BX + BW, y + 37, 2, P_DIM, 2);
   }
-  int pages = pageCount(d.n), gap = 12, x0 = CX - (pages - 1) * gap / 2;
-  if (pages > 1) for (int i = 0; i < pages; i++) cv->fillRect(x0 + i * gap - 3, 436, 6, 6, i == usagePage ? P_WHITE : P_TRACK);
+  if (pages > 1) {
+    int gap = 14, x0 = CX - (pages - 1) * gap / 2;
+    for (int i = 0; i < pages; i++) cv->fillRect(x0 + i * gap - 4, 398, 8, 8, i == usagePage ? P_WHITE : P_TRACK);
+    pt("< swipe page >", CX, 414, 1, P_DIM);
+  }
 }
 
-// Settings rows (touch targets share these rectangles).
-static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
+// Scrollable settings rows (touch targets share these rectangles; larger hit targets inside safe circle).
+static const int SET_X = 78, SET_W = 304, SET_H = 48, SET_Y0 = 86, SET_PITCH = 56, SET_VIS = 5, SET_ROWS = 9;
+static int setScroll = 0;
+static int maxSetScroll() {
+  int vis = cfg.glassUi ? 4 : SET_VIS;
+  return SET_ROWS > vis ? SET_ROWS - vis : 0;
+}
 static String btStatusLine() {
   if (bleIsSubscribed()) return String("trine linked (MTU ") + String(bleMtu()) + ")";
   if (bleIsConnected()) return "trine connecting...";
   return "waiting for trine";
 }
-static void drawSettings() {
-  pt("SETTINGS", CX, 34, 2, P_WHITE);
-  char rows[SET_ROWS][32];
-  snprintf(rows[0], 32, "Bluetooth setup");
-  snprintf(rows[1], 32, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel");
-  snprintf(rows[2], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
-  snprintf(rows[3], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
-  snprintf(rows[4], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
-  if (cfg.glassUi) snprintf(rows[5], 32, "Battery status");
-  else snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
-  snprintf(rows[6], 32, "Reset BT link");
-  snprintf(rows[7], 32, "Back");
-  for (int i = 0; i < SET_ROWS; i++) {
-    int y = SET_Y0 + i * SET_PITCH;
-    cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
-    cv->fillRect(SET_X, y, 4, SET_H, i == SET_ROWS - 1 ? P_DIM : P_BLUE);
-    pt(rows[i], SET_X + 20, y + SET_H / 2 - 7, 2, P_WHITE, 0);
+static void formatSettingRow(int idx, const Data &d, char *out, size_t cap) {
+  switch (idx) {
+    case 0: snprintf(out, cap, "Bluetooth setup"); break;
+    case 1: snprintf(out, cap, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel"); break;
+    case 2: {
+      char tn[18];
+      snprintf(tn, sizeof tn, "%s", d.targetName[0] ? d.targetName : "Bot");
+      snprintf(out, cap, "Send: %s", tn);
+      break;
+    }
+    case 3: snprintf(out, cap, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve"); break;
+    case 4: snprintf(out, cap, "Sleep: %s", SLEEP_NAMES[cfg.sleep]); break;
+    case 5: snprintf(out, cap, "Bright: %s", BRIGHT_NAMES[cfg.bright]); break;
+    case 6:
+      if (cfg.glassUi) snprintf(out, cap, "Battery: %d%%", batPct);
+      else snprintf(out, cap, "Pet: %s", pet.ok ? pet.name : "-");
+      break;
+    case 7: snprintf(out, cap, "Reset BT link"); break;
+    default: snprintf(out, cap, "Back"); break;
   }
-  pt(bleDeviceName(), CX, 392, 2, P_DIM);
-  pt(btStatusLine().c_str(), CX, 412, 2, P_DIM);
+}
+static void drawSettings(const Data &d) {
+  pt("SETTINGS", CX, 52, 2, P_WHITE);
+  if (setScroll > maxSetScroll()) setScroll = maxSetScroll();
+  for (int r = 0; r < SET_VIS; r++) {
+    int i = setScroll + r;
+    if (i >= SET_ROWS) break;
+    int y = SET_Y0 + r * SET_PITCH;
+    char row[40];
+    formatSettingRow(i, d, row, sizeof row);
+    if (strlen(row) > 22) { row[21] = '.'; row[22] = 0; }
+    cv->fillRect(SET_X, y, SET_W, SET_H, P_TRACK);
+    cv->fillRect(SET_X, y, 5, SET_H, i == SET_ROWS - 1 ? P_DIM : i == 1 ? P_GREEN : P_BLUE);
+    pt(row, SET_X + 18, y + SET_H / 2 - 7, 2, P_WHITE, 0);
+  }
+  if (SET_ROWS > SET_VIS) {
+    int th = SET_VIS * SET_PITCH - 8;
+    cv->fillRect(SET_X + SET_W + 6, SET_Y0, 4, th, P_TRACK);
+    int bh = th * SET_VIS / SET_ROWS;
+    if (bh < 14) bh = 14;
+    cv->fillRect(SET_X + SET_W + 6, SET_Y0 + (th - bh) * setScroll / maxSetScroll(), 4, bh, P_DIM);
+  }
+  pt(bleDeviceName(), CX, 384, 2, P_DIM);
+  pt(btStatusLine().c_str(), CX, 404, 1, P_DIM);
 }
 
 // ---- Bluetooth pairing screen
@@ -658,7 +714,7 @@ static size_t bleVoiceSentSamples = 0;
 static ImaAdpcmState bleAdpcm;
 
 static const uint8_t *JP_FONT = u8g2_font_b16_t_japanese3;  // 16 px at 1x: crisp, and the most kanji
-static const int JP_LINE_H = 21, V_VISIBLE = 11, V_TEXT_X = 93, V_TEXT_W = 280, V_TEXT_Y = 92;
+static const int JP_LINE_H = 22, V_VISIBLE = 10, V_TEXT_X = 88, V_TEXT_W = 286, V_TEXT_Y = 98;
 static int vLineStart[96], vLineLen[96], vNLines = 0, vScroll = 0;
 
 // Every Japanese draw and measurement goes through this: the pixel font leaves its 2x/4x text size
@@ -784,13 +840,13 @@ static void fitLine(const char *s, int maxW, char *out, size_t cap) {
   cv->setUTF8Print(false);
 }
 
-static const int BTN_Y = 354, BTN_H = 34, BTN_W = 104, BTN_CANCEL_X = 118, BTN_SEND_X = 244;
+static const int BTN_Y = 342, BTN_H = 38, BTN_W = 108, BTN_CANCEL_X = 114, BTN_SEND_X = 244;
 // three buttons when the chat is busy: CANCEL / QUEUE (run after the current turn) / STEER (redirect it)
-static const int BTN3_W = 80, BTN3_X[3] = {103, 193, 283};
+static const int BTN3_W = 82, BTN3_X[3] = {100, 192, 284};
 static void drawButton(int x, int w, const char *label, uint16_t fill, uint16_t edge) {
   cv->fillRect(x, BTN_Y, w, BTN_H, fill);
   if (edge) cv->fillRect(x, BTN_Y, 4, BTN_H, edge);
-  pt(label, x + w / 2 + (edge ? 2 : 0), BTN_Y + 10, 2, P_WHITE);
+  pt(label, x + w / 2 + (edge ? 2 : 0), BTN_Y + 11, 2, P_WHITE);
 }
 static int maxVoiceScroll() { return vNLines > V_VISIBLE ? vNLines - V_VISIBLE : 0; }
 
@@ -821,9 +877,9 @@ static void drawVoice() {
   char to[96], tl[96];
   snprintf(to, sizeof to, "> %s", vTo);
   fitLine(to, vRun ? V_TEXT_W - 52 : V_TEXT_W, tl, sizeof tl);
-  jt(tl, V_TEXT_X, 58, P_DIM);
-  if (vRun) jt("作業中", V_TEXT_X + V_TEXT_W - 44, 58, P_ORANGE);  // the chosen chat is working
-  cv->drawFastHLine(V_TEXT_X, 78, V_TEXT_W, P_TRACK);  // header rule (tap the title to change the chat)
+  jt(tl, V_TEXT_X, 66, P_DIM);
+  if (vRun) jt("作業中", V_TEXT_X + V_TEXT_W - 44, 66, P_ORANGE);  // the chosen chat is working
+  cv->drawFastHLine(V_TEXT_X, 88, V_TEXT_W, P_TRACK);  // header rule (tap the title to change the chat)
 
   for (int r = 0; r < V_VISIBLE; r++) {
     int li = vScroll + r;
@@ -836,17 +892,17 @@ static void drawVoice() {
   }
   if (vNLines > V_VISIBLE) {  // scroll bar
     int th = V_VISIBLE * JP_LINE_H;
-    cv->fillRect(378, V_TEXT_Y, 4, th, P_TRACK);
+    cv->fillRect(380, V_TEXT_Y, 4, th, P_TRACK);
     int h = th * V_VISIBLE / vNLines;
     if (h < 10) h = 10;
     int y = V_TEXT_Y + (th - h) * vScroll / maxVoiceScroll();
-    cv->fillRect(378, y, 4, h, P_DIM);
+    cv->fillRect(380, y, 4, h, P_DIM);
   }
   if (cfg.voiceAuto) {
-    pt("tap to cancel", CX, 392, 2, P_DIM);
+    pt("tap to cancel", CX, 386, 2, P_DIM);
   } else {
     if (vRun) {
-      jtc("QUEUE=次に実行  STEER=軌道修正", CX, 332, P_DIM);
+      jtc("QUEUE=次に実行  STEER=軌道修正", CX, 320, P_DIM);
       drawButton(BTN3_X[0], BTN3_W, "CANCEL", P_TRACK, P_RED);
       drawButton(BTN3_X[1], BTN3_W, "QUEUE", RGB565(44, 110, 72), 0);
       drawButton(BTN3_X[2], BTN3_W, "STEER", RGB565(150, 84, 52), 0);
@@ -1398,17 +1454,20 @@ static void drawGlassSetup() {
 }
 
 static void drawGlassBars(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "USAGE LIMITS", CX, 96, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "USAGE LIMITS", CX, 102, G_DIM, 1);
   if (d.n == 0) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, "No data", CX, CY, G_DIM);
     return;
   }
   // Strictly inscribed inside SLIDE_PORTAL_R (r <= 160) so text/bars NEVER touch the outer ring!
   const int BX = 123, BW = 220;
+  int pages = pageCount(d.n);
+  if (usagePage >= pages) usagePage = pages - 1;
+  if (usagePage < 0) usagePage = 0;
   int first = usagePage * 4;
   for (int r = 0; r < 4 && first + r < d.n; r++) {
     const Item &it = d.items[first + r];
-    int y = 114 + r * 54;
+    int y = 120 + r * 52;
     bool na = it.used < 0;
     float left = leftOf(it);
     char nm[40], pc[12], rem[24];
@@ -1426,40 +1485,42 @@ static void drawGlassBars(const Data &d) {
       remainOf(it, rem, sizeof rem);
       char rs[32];
       snprintf(rs, sizeof rs, "Resets %s", rem);
-      glassDrawText(bg, GLASS_FONT_SMALL, rs, BX + BW, y + 46, G_DIM, 2);
+      glassDrawText(bg, GLASS_FONT_SMALL, rs, BX + BW, y + 45, G_DIM, 2);
     }
   }
-  int pages = pageCount(d.n);
   if (pages > 1) {
     int gap = 12, x0 = CX - (pages - 1) * gap / 2;
     for (int i = 0; i < pages; i++) {
-      glassDrawDot(bg, (float)(x0 + i * gap), 356.0f, 3.0f,
+      glassDrawDot(bg, (float)(x0 + i * gap), 348.0f, 3.2f,
                    i == usagePage ? G_WHITE : glassRgb565(64, 72, 88));
     }
   }
 }
 
-static const int GSET_X = 127, GSET_W = 212, GSET_H = 24, GSET_Y0 = 114, GSET_PITCH = 28;
+static const int GSET_X = 114, GSET_W = 238, GSET_H = 40, GSET_Y0 = 122, GSET_PITCH = 46, GSET_VIS = 4;
 
-static void drawGlassSettings() {
-  glassDrawText(bg, GLASS_FONT_SMALL, "SETTINGS", CX, 98, G_DIM, 1);
-  char rows[SET_ROWS][32];
-  snprintf(rows[0], 32, "Bluetooth setup");
-  snprintf(rows[1], 32, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel");
-  snprintf(rows[2], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
-  snprintf(rows[3], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
-  snprintf(rows[4], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
-  snprintf(rows[5], 32, "Battery: %d%%", batPct);
-  snprintf(rows[6], 32, "Reset BT link");
-  snprintf(rows[7], 32, "Back");
-  for (int i = 0; i < SET_ROWS; i++) {
-    int y = GSET_Y0 + i * GSET_PITCH;
+static void drawGlassSettings(const Data &d) {
+  glassDrawText(bg, GLASS_FONT_SMALL, "SETTINGS", CX, 102, G_DIM, 1);
+  if (setScroll > maxSetScroll()) setScroll = maxSetScroll();
+  for (int r = 0; r < GSET_VIS; r++) {
+    int i = setScroll + r;
+    if (i >= SET_ROWS) break;
+    int y = GSET_Y0 + r * GSET_PITCH;
+    char row[40];
+    formatSettingRow(i, d, row, sizeof row);
     bool highlight = (i == 0 || i == 1);
-    glassDrawPill(bg, GSET_X, y, GSET_W, GSET_H, 10, highlight ? G_PILL_HI : G_PILL,
-                  i == SET_ROWS - 1 ? glassRgb565(56, 62, 76) : G_BORDER, 130);
-    glassDrawText(bg, GLASS_FONT_SMALL, rows[i], GSET_X + 12, y + 17, G_WHITE, 0);
+    glassDrawPill(bg, GSET_X, y, GSET_W, GSET_H, 13, highlight ? G_PILL_HI : G_PILL,
+                  i == SET_ROWS - 1 ? glassRgb565(56, 62, 76) : G_BORDER, 145);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, row, GSET_X + GSET_W / 2, y + GSET_H / 2, G_WHITE);
   }
-  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 358, G_DIM, 1);
+  if (SET_ROWS > GSET_VIS) {
+    int th = GSET_VIS * GSET_PITCH - 8;
+    int bh = th * GSET_VIS / SET_ROWS;
+    if (bh < 16) bh = 16;
+    cv->fillRect(GSET_X + GSET_W + 6, GSET_Y0, 3, th, G_PILL);
+    cv->fillRect(GSET_X + GSET_W + 6, GSET_Y0 + (th - bh) * setScroll / maxSetScroll(), 3, bh, G_DIM);
+  }
+  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 344, G_DIM, 1);
 }
 
 static void drawGlassVoice() {
@@ -1776,7 +1837,7 @@ static void renderLayer() {
     switch (screen) {
       case HOME: drawGlassHome(d); break;
       case BARS: drawGlassBars(d); break;
-      case SETTINGS: drawGlassSettings(); break;
+      case SETTINGS: drawGlassSettings(d); break;
       case SETUP: drawGlassSetup(); break;
       case VOICE: drawGlassVoice(); break;
       case THREADS: drawThreads(d); break;
@@ -1790,7 +1851,7 @@ static void renderLayer() {
   switch (screen) {
     case HOME: drawHome(d); break;
     case BARS: drawBars(d); if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE); break;
-    case SETTINGS: drawSettings(); break;
+    case SETTINGS: drawSettings(d); break;
     case SETUP: drawSetup(); break;
     case VOICE: drawVoice(); break;
     case THREADS: drawThreads(d); break;
@@ -1799,7 +1860,10 @@ static void renderLayer() {
     case PRS: drawPrs(d); break;
     case BATTERY: drawGlassBattery(); break;
   }
-  if (pttHeld && screen == DETAIL) drawDial(1.0f, true, P_ORANGE);  // talking to this chat
+}
+
+static bool usesGlassFrame(Screen s) {
+  return cfg.glassUi && glassIsReady() && s != DETAIL && s != THREADS;
 }
 
 static void pushPage(const uint16_t *page);
@@ -1807,7 +1871,7 @@ static void drawStatic() {
   uint32_t t0 = micros();
   renderLayer();
   uint32_t t1 = micros();
-  if (cfg.glassUi && glassIsReady()) {
+  if (usesGlassFrame(screen) || (otaIsActive() && cfg.glassUi && glassIsReady())) {
     static Data gd;
     portENTER_CRITICAL(&dataMux);
     gd = data;
@@ -2183,56 +2247,82 @@ static void requestDetail() {
   sendTransportLine(buf);
 }
 
-// ---- chat picker: choose which T3 chat voice messages go to
-static const int PICK_X = 83, PICK_W = 300, PICK_H = 34, PICK_Y0 = 62, PICK_PITCH = 40, PICK_ROWS = 7;
-static const int PICK_FIXED = 2;  // "latest", "new chat"
+// ---- chat picker: choose which T3 chat / Bot voice messages go to
+static const int PICK_X = 78, PICK_W = 304, PICK_H = 48, PICK_Y0 = 84, PICK_PITCH = 54, PICK_ROWS = 5;
+static const int PICK_FIXED = 3;  // "bot", "latest", "new"
 static int pickCount() { int n; portENTER_CRITICAL(&dataMux); n = data.nThr + PICK_FIXED; portEXIT_CRITICAL(&dataMux); return n; }
 static int maxPickScroll() { int m = pickCount() - PICK_ROWS; return m > 0 ? m : 0; }
 
 static void drawThreads(const Data &d) {
-  pt("SEND TO", CX, 34, 2, P_WHITE);
+  pt("SEND TO", CX, 50, 2, P_WHITE);
   int total = d.nThr + PICK_FIXED;
+  if (thrScroll > maxPickScroll()) thrScroll = maxPickScroll();
   for (int r = 0; r < PICK_ROWS; r++) {
     int idx = thrScroll + r;
     if (idx >= total) break;
     int y = PICK_Y0 + r * PICK_PITCH;
     const Data::Thr *th = idx >= PICK_FIXED ? &d.thr[idx - PICK_FIXED] : nullptr;
-    bool selected = idx == 0 ? !strcmp(d.target, "latest") : idx == 1 ? !strcmp(d.target, "new") : !strcmp(d.target, th->id);
+    bool selected = idx == 0 ? (!strcmp(d.target, "bot") || !strncmp(d.target, "bot:", 4))
+                  : idx == 1 ? !strcmp(d.target, "latest")
+                  : idx == 2 ? !strcmp(d.target, "new")
+                  : !strcmp(d.target, th->id);
     cv->fillRect(PICK_X, y, PICK_W, PICK_H, P_TRACK);
-    cv->fillRect(PICK_X, y, 4, PICK_H, selected ? P_GREEN : idx == 1 ? P_BLUE : P_DIM);
-    char t[80];
-    if (idx == 0) snprintf(t, sizeof t, "Latest chat (auto)");
-    else if (idx == 1) snprintf(t, sizeof t, "+ 新しいチャット (No project)");
-    else fitLine(th->title[0] ? th->title : "(untitled)", PICK_W - 74, t, sizeof t);
-    jt(t, PICK_X + 14, y + 10, selected ? P_WHITE : P_DIM);
-    if (th && th->run) jt("作業中", PICK_X + PICK_W - 52, y + 10, P_ORANGE);  // working right now
+    cv->fillRect(PICK_X, y, 5, PICK_H, selected ? P_GREEN : idx == 0 ? P_ORANGE : idx == 2 ? P_BLUE : P_DIM);
+    char t[96];
+    if (idx == 0) snprintf(t, sizeof t, "Default Bot (trine)");
+    else if (idx == 1) snprintf(t, sizeof t, "Latest chat (auto)");
+    else if (idx == 2) snprintf(t, sizeof t, "+ 新しいチャット");
+    else fitLine(th->title[0] ? th->title : "(untitled)", PICK_W - (th->run ? 76 : 26), t, sizeof t);
+    jt(t, PICK_X + 14, y + 6, selected ? P_WHITE : P_DIM);
+    if (th) {
+      char meta[56] = "";
+      if (th->env[0] && th->proj[0]) snprintf(meta, sizeof meta, "%s · %s", th->env, th->proj);
+      else if (th->env[0]) snprintf(meta, sizeof meta, "%s", th->env);
+      else if (th->proj[0]) snprintf(meta, sizeof meta, "%s", th->proj);
+      if (meta[0]) {
+        char mf[64];
+        fitLine(meta, PICK_W - 26, mf, sizeof mf);
+        jt(mf, PICK_X + 14, y + 26, P_DIM);
+      }
+      if (th->run) jt("作業中", PICK_X + PICK_W - 52, y + 6, P_ORANGE);
+    } else if (idx == 0) {
+      jt("trine設定のBotへ送信", PICK_X + 14, y + 26, P_DIM);
+    }
   }
   if (total > PICK_ROWS) {  // scroll bar
     int th = PICK_ROWS * PICK_PITCH - 6;
-    cv->fillRect(PICK_X + PICK_W + 8, PICK_Y0, 4, th, P_TRACK);
+    cv->fillRect(PICK_X + PICK_W + 6, PICK_Y0, 4, th, P_TRACK);
     int h = th * PICK_ROWS / total;
-    if (h < 10) h = 10;
-    cv->fillRect(PICK_X + PICK_W + 8, PICK_Y0 + (th - h) * thrScroll / maxPickScroll(), 4, h, P_DIM);
+    if (h < 12) h = 12;
+    cv->fillRect(PICK_X + PICK_W + 6, PICK_Y0 + (th - h) * thrScroll / maxPickScroll(), 4, h, P_DIM);
   }
-  pt("tap to choose", CX, 392, 2, P_DIM);
+  pt("tap to choose", CX, 396, 2, P_DIM);
 }
 
 static void pickTap(int x, int y) {
   if (x < PICK_X || x > PICK_X + PICK_W) return;
   int row = (y - PICK_Y0) / PICK_PITCH;
-  if (y < PICK_Y0 || row >= PICK_ROWS || (y - PICK_Y0) % PICK_PITCH > PICK_H) return;
+  if (y < PICK_Y0 || row < 0 || row >= PICK_ROWS || (y - PICK_Y0) % PICK_PITCH > PICK_H) return;
   int idx = thrScroll + row;
   char id[68];
   portENTER_CRITICAL(&dataMux);
-  if (idx <= 0) strlcpy(id, "latest", sizeof id);
-  else if (idx == 1) strlcpy(id, "new", sizeof id);
+  if (idx <= 0) strlcpy(id, "bot", sizeof id);
+  else if (idx == 1) strlcpy(id, "latest", sizeof id);
+  else if (idx == 2) strlcpy(id, "new", sizeof id);
   else if (idx - PICK_FIXED < data.nThr) strlcpy(id, data.thr[idx - PICK_FIXED].id, sizeof id);
   else id[0] = 0;
-  if (id[0]) strlcpy(data.target, id, sizeof data.target);  // show the choice at once
+  if (id[0]) {
+    strlcpy(data.target, id, sizeof data.target);
+    if (!strcmp(id, "bot")) strlcpy(data.targetName, "Bot", sizeof data.targetName);
+    else if (!strcmp(id, "latest")) strlcpy(data.targetName, "Latest", sizeof data.targetName);
+    else if (!strcmp(id, "new")) strlcpy(data.targetName, "New chat", sizeof data.targetName);
+    else strlcpy(data.targetName, data.thr[idx - PICK_FIXED].title, sizeof data.targetName);
+  }
   portEXIT_CRITICAL(&dataMux);
   if (!id[0]) return;
   voiceCtl("TARGET", 0, id);
   screen = threadsReturn;
+  forceFullFlush = true;
   dirty = true;
 }
 
@@ -2243,47 +2333,66 @@ static void drawScrollBar(int x, int y0, int h, int scroll, int total, int rows)
   if (total <= rows) return;
   cv->fillRect(x, y0, 4, h, P_TRACK);
   int bh = h * rows / total;
-  if (bh < 10) bh = 10;
+  if (bh < 12) bh = 12;
   cv->fillRect(x, y0 + (h - bh) * scroll / maxScroll(total, rows), 4, bh, P_DIM);
 }
 static bool runningSt(const char *s) {
-  return !strcmp(s, "running") || !strcmp(s, "preparing") || !strcmp(s, "queued") || !strcmp(s, "starting") || !strcmp(s, "waiting");
+  return !strcmp(s, "running") || !strcmp(s, "preparing") || !strcmp(s, "queued") || !strcmp(s, "starting") || !strcmp(s, "waiting") || !strcmp(s, "run") || !strcmp(s, "wait");
 }
 
+static const int CLIST_X = 78, CLIST_W = 304, CLIST_H = 50, CLIST_Y0 = 84, CLIST_PITCH = 56, CLIST_ROWS = 5;
 static void drawChatList(const Data &d) {
-  pt("CHATS", CX, 34, 2, P_WHITE);
+  pt("CHATS", CX, 50, 2, P_WHITE);
   if (!d.nThr) { pt(linkFresh() ? "no chats" : "no link", CX, CY - 7, 2, P_DIM); return; }
-  for (int r = 0; r < PICK_ROWS; r++) {
+  if (listScroll > maxScroll(d.nThr, CLIST_ROWS)) listScroll = maxScroll(d.nThr, CLIST_ROWS);
+  for (int r = 0; r < CLIST_ROWS; r++) {
     int idx = listScroll + r;
     if (idx >= d.nThr) break;
     const Data::Thr &th = d.thr[idx];
-    int y = PICK_Y0 + r * PICK_PITCH;
-    cv->fillRect(PICK_X, y, PICK_W, PICK_H, P_TRACK);
-    cv->fillRect(PICK_X, y, 4, PICK_H, th.run ? P_ORANGE : P_DIM);
+    int y = CLIST_Y0 + r * CLIST_PITCH;
+    bool isWait = !strcmp(th.st, "wait") || !strcmp(th.st, "waiting");
+    bool isFail = !strcmp(th.st, "fail") || !strcmp(th.st, "failed");
+    uint16_t accent = isWait ? P_YELLOW : isFail ? P_RED : th.run ? P_ORANGE : P_DIM;
+    cv->fillRect(CLIST_X, y, CLIST_W, CLIST_H, P_TRACK);
+    cv->fillRect(CLIST_X, y, 5, CLIST_H, accent);
+    const char *badge = isWait ? "待機" : isFail ? "失敗" : th.run ? "作業中" : "";
+    int badgeW = badge[0] ? (!strcmp(badge, "作業中") ? 54 : 38) : 0;
     char t[160];
-    fitLine(th.title[0] ? th.title : "(untitled)", PICK_W - (th.run ? 74 : 24), t, sizeof t);
-    jt(t, PICK_X + 14, y + 10, P_WHITE);
-    if (th.run) jt("作業中", PICK_X + PICK_W - 52, y + 10, P_ORANGE);
+    fitLine(th.title[0] ? th.title : "(untitled)", CLIST_W - 22 - badgeW, t, sizeof t);
+    jt(t, CLIST_X + 14, y + 5, P_WHITE);
+    if (badge[0]) jt(badge, CLIST_X + CLIST_W - badgeW - 4, y + 5, accent);
+    char meta[64] = "";
+    if (th.env[0] && th.proj[0]) snprintf(meta, sizeof meta, "%s · %s", th.env, th.proj);
+    else if (th.env[0]) snprintf(meta, sizeof meta, "%s", th.env);
+    else if (th.proj[0]) snprintf(meta, sizeof meta, "%s", th.proj);
+    if (meta[0]) {
+      char mf[80];
+      fitLine(meta, CLIST_W - 24, mf, sizeof mf);
+      jt(mf, CLIST_X + 14, y + 27, P_DIM);
+    }
   }
-  drawScrollBar(PICK_X + PICK_W + 8, PICK_Y0, PICK_ROWS * PICK_PITCH - 6, listScroll, d.nThr, PICK_ROWS);
-  pt("tap to open", CX, 392, 2, P_DIM);
+  drawScrollBar(CLIST_X + CLIST_W + 6, CLIST_Y0, CLIST_ROWS * CLIST_PITCH - 6, listScroll, d.nThr, CLIST_ROWS);
+  pt("tap to open", CX, 396, 2, P_DIM);
 }
 
-static const int D_X = 93, D_W = 276, D_Y = 84, D_VISIBLE = 12, D_MAXL = 200;
+static const int D_X = 78, D_W = 304, D_MAXL = 200;
 static Detail detShown;  // the copy being drawn (loop only)
 static uint32_t detShownVer = 0;
 static char detTitleHint[112] = "";  // from the list, until the detail arrives
 static int dStart[D_MAXL], dLen[D_MAXL];
 static uint8_t dKind[D_MAXL];  // 0 agent, 1 user, 2 gap between messages
 static int dN = 0, dScroll = 0;
-static int maxDetScroll() { return maxScroll(dN, D_VISIBLE); }
+static bool detHasSubMeta() { return detShown.model[0] || detShown.branch[0]; }
+static int detVisibleRows() { return detHasSubMeta() ? 11 : 12; }
+static int detBodyY() { return detHasSubMeta() ? 122 : 104; }
+static int maxDetScroll() { return maxScroll(dN, detVisibleRows()); }
 
 static void wrapDetail() {
   bool atEnd = dN == 0 || dScroll >= maxDetScroll();  // follow new messages unless scrolled back
   int n = 0;
   for (int i = 0; i < detShown.n && n < D_MAXL - 1; i++) {
     if (n) { dStart[n] = 0; dLen[n] = 0; dKind[n] = 2; n++; }
-    int k = wrapText(detShown.text + detShown.off[i], D_W, dStart + n, dLen + n, D_MAXL - n);
+    int k = wrapText(detShown.text + detShown.off[i], D_W - 10, dStart + n, dLen + n, D_MAXL - n);
     for (int j = 0; j < k; j++) { dStart[n + j] += detShown.off[i]; dKind[n + j] = detShown.user[i]; }
     n += k;
   }
@@ -2295,24 +2404,29 @@ static void openDetail(const char *id, const char *title) {
   strlcpy(detId, id, sizeof detId);
   u8cpy(detTitleHint, title, sizeof detTitleHint);
   detShown.id[0] = 0;
+  detShown.env[0] = 0;
+  detShown.proj[0] = 0;
+  detShown.branch[0] = 0;
+  detShown.model[0] = 0;
   detShownVer = detVersion - 1;  // pick up a cached copy of this chat at once
   dN = 0;
   dScroll = 0;
   screen = DETAIL;
+  forceFullFlush = true;
   dirty = true;
   requestDetail();
 }
 
-static const int GLIST_X = 123, GLIST_W = 220, GLIST_H = 34, GLIST_Y0 = 118, GLIST_PITCH = 42, GLIST_ROWS = 5;
-static const int GPR_X = 123, GPR_W = 220, GPR_H = 44, GPR_Y0 = 118, GPR_PITCH = 52, GPR_ROWS = 4;
+static const int GLIST_X = 114, GLIST_W = 238, GLIST_H = 46, GLIST_Y0 = 122, GLIST_PITCH = 52, GLIST_ROWS = 4;
+static const int GPR_X = 114, GPR_W = 238, GPR_H = 46, GPR_Y0 = 122, GPR_PITCH = 52, GPR_ROWS = 4;
 
 static void chatListTap(int x, int y) {
-  int lx = cfg.glassUi ? GLIST_X : PICK_X;
-  int lw = cfg.glassUi ? GLIST_W : PICK_W;
-  int lh = cfg.glassUi ? GLIST_H : PICK_H;
-  int ly0 = cfg.glassUi ? GLIST_Y0 : PICK_Y0;
-  int lp = cfg.glassUi ? GLIST_PITCH : PICK_PITCH;
-  int lrows = cfg.glassUi ? GLIST_ROWS : PICK_ROWS;
+  int lx = cfg.glassUi ? GLIST_X : CLIST_X;
+  int lw = cfg.glassUi ? GLIST_W : CLIST_W;
+  int lh = cfg.glassUi ? GLIST_H : CLIST_H;
+  int ly0 = cfg.glassUi ? GLIST_Y0 : CLIST_Y0;
+  int lp = cfg.glassUi ? GLIST_PITCH : CLIST_PITCH;
+  int lrows = cfg.glassUi ? GLIST_ROWS : CLIST_ROWS;
   if (x < lx || x > lx + lw) return;
   int row = (y - ly0) / lp;
   if (y < ly0 || row < 0 || row >= lrows || (y - ly0) % lp > lh) return;
@@ -2325,41 +2439,91 @@ static void chatListTap(int x, int y) {
   if (ok) openDetail(id, title);
 }
 
+// Borderless full-circle chat detail view (no outer glass/gauge ring so messages have maximum room).
 static void drawDetail() {
   bool have = detShown.id[0] && !strcmp(detShown.id, detId);
   const char *title = have && detShown.title[0] ? detShown.title : detTitleHint;
-  bool run = have && runningSt(detShown.st), failed = have && !strcmp(detShown.st, "failed");
+  bool isWait = have && (!strcmp(detShown.st, "waiting") || !strcmp(detShown.st, "wait"));
+  bool run = have && runningSt(detShown.st);
+  bool failed = have && (!strcmp(detShown.st, "failed") || !strcmp(detShown.st, "fail"));
+  bool done = have && (!strcmp(detShown.st, "completed") || !strcmp(detShown.st, "done"));
+
+  // Top safe strip (y=50, safe width ~244 px -> x=112..354): environment/project + status pill
+  char topMeta[72] = "";
+  if (have && detShown.env[0] && detShown.proj[0]) snprintf(topMeta, sizeof topMeta, "%s · %s", detShown.env, detShown.proj);
+  else if (have && detShown.env[0]) snprintf(topMeta, sizeof topMeta, "%s", detShown.env);
+  else if (have && detShown.proj[0]) snprintf(topMeta, sizeof topMeta, "%s", detShown.proj);
+  else snprintf(topMeta, sizeof topMeta, "CHAT");
+
+  const char *stLbl = isWait ? "待機" : run ? "作業中" : failed ? "失敗" : done ? "完了" : "";
+  uint16_t stCol = isWait ? P_YELLOW : run ? P_ORANGE : failed ? P_RED : done ? P_GREEN : P_DIM;
+  int stW = stLbl[0] ? (!strcmp(stLbl, "作業中") ? 54 : 38) : 0;
+  char topFit[96];
+  fitLine(topMeta, 240 - stW, topFit, sizeof topFit);
+  jt(topFit, 112, 50, P_BLUE);
+  if (stLbl[0]) jt(stLbl, 354 - stW, 50, stCol);
+
+  // Title line (y=72, safe width ~290 px -> x=88..378)
   char t[200];
-  fitLine(title[0] ? title : "(untitled)", (run || failed) ? D_W - 52 : D_W, t, sizeof t);
-  jt(t, D_X, 50, P_WHITE);
-  if (run) jt("作業中", D_X + D_W - 44, 50, P_ORANGE);
-  else if (failed) jt("失敗", D_X + D_W - 30, 50, P_RED);
-  cv->drawFastHLine(D_X, 74, D_W, P_TRACK);
+  fitLine(title[0] ? title : "(untitled)", 290, t, sizeof t);
+  jt(t, 88, 72, RGB565(242, 246, 255));
+
+  // Optional model / branch line (y=94, safe width ~304 px -> x=78..382)
+  bool hasSub = have && detHasSubMeta();
+  if (hasSub) {
+    char sub[96] = "";
+    if (detShown.model[0] && detShown.branch[0]) snprintf(sub, sizeof sub, "%s · %s", detShown.model, detShown.branch);
+    else if (detShown.model[0]) snprintf(sub, sizeof sub, "%s", detShown.model);
+    else snprintf(sub, sizeof sub, "%s", detShown.branch);
+    char subFit[112];
+    fitLine(sub, D_W, subFit, sizeof subFit);
+    jt(subFit, D_X, 94, P_DIM);
+  }
+
+  int ruleY = hasSub ? 115 : 97;
+  int bodyY = detBodyY();
+  int visRows = detVisibleRows();
+  cv->drawFastHLine(D_X, ruleY, D_W, P_TRACK);
+
   if (!have) { pt("loading...", CX, CY - 7, 2, P_DIM); return; }
   if (detShown.err[0]) { fitLine(detShown.err, D_W, t, sizeof t); jt(t, D_X, CY - 10, P_RED); return; }
   if (!dN) { pt("no messages", CX, CY - 7, 2, P_DIM); return; }
-  static const uint16_t P_USER = RGB565(236, 196, 170);
-  for (int r = 0; r < D_VISIBLE; r++) {
+
+  static const uint16_t P_USER = RGB565(250, 218, 190);
+  static const uint16_t P_USER_BG = RGB565(32, 23, 18);
+  static const uint16_t P_AGENT = RGB565(232, 238, 248);
+  if (dScroll > maxDetScroll()) dScroll = maxDetScroll();
+  for (int r = 0; r < visRows; r++) {
     int li = dScroll + r;
     if (li >= dN) break;
-    if (dKind[li] == 2) continue;
-    int y = D_Y + r * JP_LINE_H;
+    int y = bodyY + r * JP_LINE_H;
+    if (dKind[li] == 2) {
+      cv->drawFastHLine(D_X + 12, y + JP_LINE_H / 2, D_W - 24, RGB565(18, 22, 30));
+      continue;
+    }
     char line[160];
     int l = dLen[li] < 159 ? dLen[li] : 159;
     memcpy(line, detShown.text + dStart[li], l);
     line[l] = 0;
-    if (dKind[li] == 1) cv->fillRect(D_X - 8, y + 3, 3, 15, P_ORANGE);  // your messages
-    jt(line, D_X, y, dKind[li] == 1 ? P_USER : P_WHITE);
+    if (dKind[li] == 1) {
+      cv->fillRect(D_X, y - 1, D_W, JP_LINE_H, P_USER_BG);
+      cv->fillRect(D_X, y - 1, 3, JP_LINE_H, P_ORANGE);
+      jt(line, D_X + 8, y + 1, P_USER);
+    } else {
+      jt(line, D_X + 2, y + 1, P_AGENT);
+    }
   }
-  drawScrollBar(D_X + D_W + 6, D_Y, D_VISIBLE * JP_LINE_H, dScroll, dN, D_VISIBLE);
-  if (!pttHeld) jtc("下ボタン長押しでこのチャットに話す", CX, 350, P_DIM);
+  drawScrollBar(D_X + D_W + 6, bodyY, visRows * JP_LINE_H, dScroll, dN, visRows);
+  if (pttHeld) jtc("● 録音中... 離して送信", CX, 390, P_ORANGE);
+  else jtc("下ボタン長押しでこのチャットに話す", CX, 390, P_DIM);
 }
 
 // ---- open pull requests (swipe in from the left)
-static const int PR_Y0 = 62, PR_PITCH = 52, PR_H = 46, PR_ROWS = 6;
+static const int PR_X = 78, PR_W = 304, PR_Y0 = 84, PR_PITCH = 56, PR_H = 50, PR_ROWS = 5;
 static void drawPrs(const Data &d) {
-  pt("PULL REQUESTS", CX, 34, 2, P_WHITE);
+  pt("PULL REQUESTS", CX, 50, 2, P_WHITE);
   if (!d.nPr) { pt(linkFresh() ? "no open PRs" : "no link", CX, CY - 7, 2, P_DIM); return; }
+  if (prScroll > maxScroll(d.nPr, PR_ROWS)) prScroll = maxScroll(d.nPr, PR_ROWS);
   for (int r = 0; r < PR_ROWS; r++) {
     int idx = prScroll + r;
     if (idx >= d.nPr) break;
@@ -2367,47 +2531,61 @@ static void drawPrs(const Data &d) {
     int y = PR_Y0 + r * PR_PITCH;
     const char *word = p.conflict ? "conflict" : !strcmp(p.chk, "failing") ? "CI fail" : !strcmp(p.chk, "pending") ? "CI ..." : !strcmp(p.chk, "passing") ? "CI ok" : !strcmp(p.chk, "draft") ? "draft" : "";
     uint16_t c = p.conflict || !strcmp(p.chk, "failing") ? P_RED : !strcmp(p.chk, "pending") ? P_YELLOW : !strcmp(p.chk, "passing") ? P_GREEN : P_DIM;
-    cv->fillRect(PICK_X, y, PICK_W, PR_H, P_TRACK);
-    cv->fillRect(PICK_X, y, 4, PR_H, c);
+    cv->fillRect(PR_X, y, PR_W, PR_H, P_TRACK);
+    cv->fillRect(PR_X, y, 5, PR_H, c);
     char t[200], m[48];
-    fitLine(p.title, PICK_W - 24, t, sizeof t);
-    jt(t, PICK_X + 14, y + 4, P_WHITE);
+    fitLine(p.title, PR_W - 22, t, sizeof t);
+    jt(t, PR_X + 14, y + 5, P_WHITE);
     snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? "  review" : "");
-    fitLine(m, PICK_W - 90, t, sizeof t);
-    jt(t, PICK_X + 14, y + 25, P_DIM);
-    if (word[0]) jt(word, PICK_X + PICK_W - 68, y + 25, c);
+    fitLine(m, PR_W - 92, t, sizeof t);
+    jt(t, PR_X + 14, y + 27, P_DIM);
+    if (word[0]) jt(word, PR_X + PR_W - 68, y + 27, c);
   }
-  drawScrollBar(PICK_X + PICK_W + 8, PR_Y0, PR_ROWS * PR_PITCH - 6, prScroll, d.nPr, PR_ROWS);
+  drawScrollBar(PR_X + PR_W + 6, PR_Y0, PR_ROWS * PR_PITCH - 6, prScroll, d.nPr, PR_ROWS);
 }
 
 static void drawGlassChatList(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 96, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 102, G_DIM, 1);
   if (!d.nThr) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No chats" : "Offline", CX, CY, G_DIM);
     return;
   }
+  if (listScroll > maxScroll(d.nThr, GLIST_ROWS)) listScroll = maxScroll(d.nThr, GLIST_ROWS);
   for (int r = 0; r < GLIST_ROWS; r++) {
     int idx = listScroll + r;
     if (idx >= d.nThr) break;
     const Data::Thr &th = d.thr[idx];
     int y = GLIST_Y0 + r * GLIST_PITCH;
+    bool isWait = !strcmp(th.st, "wait") || !strcmp(th.st, "waiting");
+    bool isFail = !strcmp(th.st, "fail") || !strcmp(th.st, "failed");
+    uint16_t dotC = isWait ? G_AMBER : isFail ? G_CORAL : th.run ? G_BLUE : G_DIM;
     glassDrawPill(bg, GLIST_X, y, GLIST_W, GLIST_H, 12, th.run ? G_PILL_HI : G_PILL,
-                  th.run ? G_BLUE : G_BORDER, 150);
-    glassDrawDot(bg, (float)(GLIST_X + 13), (float)(y + GLIST_H / 2), 3.4f, th.run ? G_BLUE : G_DIM);
+                  th.run || isWait || isFail ? dotC : G_BORDER, 150);
+    glassDrawDot(bg, (float)(GLIST_X + 12), (float)(y + 15), 3.2f, dotC);
     char t[160];
-    fitLine(th.title[0] ? th.title : "(untitled)", GLIST_W - (th.run ? 76 : 32), t, sizeof t);
-    jt(t, GLIST_X + 24, y + 10, G_WHITE);
-    if (th.run) jt("作業中", GLIST_X + GLIST_W - 48, y + 10, G_BLUE);
+    fitLine(th.title[0] ? th.title : "(untitled)", GLIST_W - (th.run ? 72 : 28), t, sizeof t);
+    jt(t, GLIST_X + 22, y + 4, G_WHITE);
+    if (th.run) jt(isWait ? "待機" : "作業中", GLIST_X + GLIST_W - (isWait ? 38 : 50), y + 4, dotC);
+    char meta[56] = "";
+    if (th.env[0] && th.proj[0]) snprintf(meta, sizeof meta, "%s · %s", th.env, th.proj);
+    else if (th.env[0]) snprintf(meta, sizeof meta, "%s", th.env);
+    else if (th.proj[0]) snprintf(meta, sizeof meta, "%s", th.proj);
+    if (meta[0]) {
+      char mf[64];
+      fitLine(meta, GLIST_W - 28, mf, sizeof mf);
+      jt(mf, GLIST_X + 22, y + 24, G_DIM);
+    }
   }
-  glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 352, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 348, G_DIM, 1);
 }
 
 static void drawGlassPrs(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "PULL REQUESTS", CX, 96, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "PULL REQUESTS", CX, 102, G_DIM, 1);
   if (!d.nPr) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No open PRs" : "Offline", CX, CY, G_DIM);
     return;
   }
+  if (prScroll > maxScroll(d.nPr, GPR_ROWS)) prScroll = maxScroll(d.nPr, GPR_ROWS);
   for (int r = 0; r < GPR_ROWS; r++) {
     int idx = prScroll + r;
     if (idx >= d.nPr) break;
@@ -2418,11 +2596,11 @@ static void drawGlassPrs(const Data &d) {
     glassDrawPill(bg, GPR_X, y, GPR_W, GPR_H, 12, G_PILL, c, 150);
     char t[200], m[48];
     fitLine(p.title, GPR_W - 22, t, sizeof t);
-    jt(t, GPR_X + 12, y + 4, G_WHITE);
+    jt(t, GPR_X + 12, y + 5, G_WHITE);
     snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? " rev" : "");
     fitLine(m, GPR_W - 80, t, sizeof t);
-    jt(t, GPR_X + 12, y + 24, G_DIM);
-    if (word[0]) jt(word, GPR_X + GPR_W - 60, y + 24, c);
+    jt(t, GPR_X + 12, y + 25, G_DIM);
+    if (word[0]) jt(word, GPR_X + GPR_W - 60, y + 25, c);
   }
 }
 
@@ -2520,7 +2698,7 @@ static void endVoice() {
 static Screen edgeTarget(int dir) {
   switch (screen) {
     case HOME: return dir == 1 ? SETTINGS : dir == 2 ? TLIST : dir == 3 ? PRS : dir == 4 ? BARS : HOME;
-    case BARS: return dir == 1 ? HOME : dir == 2 ? TLIST : dir == 3 ? PRS : BARS;
+    case BARS: return dir == 1 ? HOME : BARS;  // horizontal swipes page through usage bars instead of leaving
     case TLIST: return dir == 3 ? HOME : TLIST;
     case DETAIL: return dir == 3 ? TLIST : DETAIL;
     case PRS: return dir == 2 ? HOME : PRS;
@@ -2532,6 +2710,7 @@ static Screen edgeTarget(int dir) {
 static void prepareScreen(Screen to) {  // a screen entered by a swipe starts at its top
   if (to == TLIST && screen != DETAIL) listScroll = 0;
   if (to == PRS) prScroll = 0;
+  if (to == SETTINGS) setScroll = 0;
   if (to == BARS && screen != BARS) usagePage = 0;
 }
 
@@ -2561,10 +2740,14 @@ static void slideRow(int r, int x0, int w, int px, uint16_t *out) {
   if (b1 > b0) memcpy(out + (b0 - x0), pageB + r * W + (b0 - offB), (b1 - b0) * 2);
 }
 
+static bool slideUsesGlass(Screen from, Screen to) {
+  return usesGlassFrame(from) && usesGlassFrame(to);
+}
+
 // Send a frame in 8-row bands, each as wide as its widest row inside the glass (the corners outside
 // the round glass are never sent; the band's row nearest the centre is its widest).
 static void pushSlideFrame(int px) {
-  if (cfg.glassUi && glassIsReady()) {
+  if (slideUsesGlass(slide.from, slide.to)) {
     // Portal-clipped slide: ONLY updates the inner circular aperture (r <= 162, ~82K px -> ~16-20 ms
     // = 50-60 FPS!) while the glowing Liquid Glass outer ring stays crisp & untouched with ZERO overlap!
     int yMin = (CY - SLIDE_PORTAL_R) & ~1;
@@ -2651,7 +2834,7 @@ static void toPortalBeOrder(uint16_t *dst, const uint16_t *src) {
 
 static void prerenderSlide(Screen to) {
   Screen from = screen;
-  if (cfg.glassUi && glassIsReady()) {
+  if (slideUsesGlass(from, to)) {
     uint32_t c0 = micros();
     toPortalBeOrder(pageA, bg);  // pre-byteswapped BE for 50-60 FPS memcpy slides!
     prepareScreen(to);
@@ -2667,6 +2850,7 @@ static void prerenderSlide(Screen to) {
     dirty = true;
     return;
   }
+  if (cfg.glassUi && glassIsReady()) toPanelOrder(pageA, bg);
   addPet(pageA);  // pageA mirrors the panel except the pet (drawn on its own): add it while bg is still ours
   prepareScreen(to);
   screen = to;
@@ -2712,7 +2896,7 @@ static bool beginSlide(int dir) {
 static void dragSlide(int travel) {  // finger travel along the slide axis since touch-down
   uint32_t now = millis();
   // Map travel over the inner portal width (~324 px) so the slide tracks your thumb 1:1 snappily!
-  float span = cfg.glassUi ? (float)(SLIDE_PORTAL_R * 2) : (float)(slide.axis ? H : W);
+  float span = slideUsesGlass(slide.from, slide.to) ? (float)(SLIDE_PORTAL_R * 2) : (float)(slide.axis ? H : W);
   float t = constrain((float)(travel * slide.sign) / span, 0.0f, 1.0f);
   float dt = (now - slide.lastMs) / 1000.0f;
   if (dt > 0.004f) { slide.v = 0.55f * slide.v + 0.45f * (t - slide.t) / dt; slide.lastMs = now; }
@@ -2729,21 +2913,22 @@ static void releaseSlide() {
 // The panel now shows exactly one of the two pages: make the mirror and the diff cache say so, then
 // let the normal redraw continue on top of it.
 static void finishSlide() {
+  bool glassSlide = slideUsesGlass(slide.from, slide.to);
   slide.on = false;
   if (slide.commit) {
     uint16_t *t = pageA; pageA = pageB; pageB = t;  // the pulled-in page is what the panel shows
     if (shown) memcpy(shown, bg, W * H * 2);         // bg still holds its layer (rendered at the start)
     screen = slide.to;
     shownScreen = screen;
-    forceFullFlush = false;
+    forceFullFlush = !glassSlide && usesGlassFrame(screen);
     // In Glass mode, pageB is already cleanly rendered on the panel inside the portal and bg holds slide.to:
     // skip the redundant full redraw so settling has ZERO hitch!
-    dirty = !(cfg.glassUi && glassIsReady() && screen != DETAIL && screen != THREADS);
+    dirty = !glassSlide;
   } else {
     screen = slide.from;  // the mirror and the diff cache never changed
     shownScreen = screen;
     forceFullFlush = false;
-    if (cfg.glassUi && glassIsReady()) {
+    if (glassSlide) {
       renderLayer();  // restore bg in memory without flashing the panel
       dirty = false;
     } else {
@@ -2767,7 +2952,7 @@ static void stepSlide() {
     if (fabsf(step) >= fabsf(gap)) step = gap;
     slide.t += step;
   }
-  int spanPx = cfg.glassUi ? (SLIDE_PORTAL_R * 2) : (slide.axis ? H : W);
+  int spanPx = slideUsesGlass(slide.from, slide.to) ? (SLIDE_PORTAL_R * 2) : (slide.axis ? H : W);
   int px = (int)lroundf(slide.t * (float)spanPx);
   if (px != slide.shownPx) { pushSlideFrame(px); slide.shownPx = px; }
   if (slide.settling && slide.t == (slide.commit ? 1.0f : 0.0f)) finishSlide();
@@ -2776,6 +2961,7 @@ static void stepSlide() {
 static void scrollBy(int d) {
   if (screen == VOICE) { int v = vScroll + d; vScroll = v < 0 ? 0 : v > maxVoiceScroll() ? maxVoiceScroll() : v; }
   else if (screen == THREADS) { int v = thrScroll + d; thrScroll = v < 0 ? 0 : v > maxPickScroll() ? maxPickScroll() : v; }
+  else if (screen == SETTINGS) setScroll = constrain(setScroll + d, 0, maxSetScroll());
   else if (screen == DETAIL) dScroll = constrain(dScroll + d, 0, maxDetScroll());
   else if (screen == TLIST || screen == PRS) {
     int n;
@@ -2783,7 +2969,7 @@ static void scrollBy(int d) {
     n = screen == TLIST ? data.nThr : data.nPr;
     portEXIT_CRITICAL(&dataMux);
     int &sc = screen == TLIST ? listScroll : prScroll;
-    int rows = screen == TLIST ? (cfg.glassUi ? GLIST_ROWS : PICK_ROWS) : (cfg.glassUi ? GPR_ROWS : PR_ROWS);
+    int rows = screen == TLIST ? (cfg.glassUi ? GLIST_ROWS : CLIST_ROWS) : (cfg.glassUi ? GPR_ROWS : PR_ROWS);
     sc = constrain(sc + d, 0, maxScroll(n, rows));
   }
   dirty = true;
@@ -2795,20 +2981,30 @@ static void settingsTap(int x, int y) {
   int sh = cfg.glassUi ? GSET_H : SET_H;
   int sy0 = cfg.glassUi ? GSET_Y0 : SET_Y0;
   int sp = cfg.glassUi ? GSET_PITCH : SET_PITCH;
+  int svis = cfg.glassUi ? GSET_VIS : SET_VIS;
   if (x < sx || x > sx + sw) return;
-  int row = (y - sy0) / sp;
-  if (y < sy0 || row < 0 || row >= SET_ROWS || (y - sy0) % sp > sh) return;
+  int visRow = (y - sy0) / sp;
+  if (y < sy0 || visRow < 0 || visRow >= svis || (y - sy0) % sp > sh) return;
+  int row = setScroll + visRow;
+  if (row < 0 || row >= SET_ROWS) return;
   switch (row) {
     case 0: startBtSetup(); screen = SETUP; break;
     case 1:
       cfg.glassUi = !cfg.glassUi;
       saveCfg();
+      setScroll = constrain(setScroll, 0, maxSetScroll());
       forceFullFlush = true;
       break;
-    case 2: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
-    case 3: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
-    case 4: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
-    case 5:
+    case 2:
+      threadsReturn = SETTINGS;
+      thrScroll = 0;
+      screen = THREADS;
+      forceFullFlush = true;
+      break;
+    case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
+    case 4: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
+    case 5: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
+    case 6:
       if (cfg.glassUi) {
         screen = BATTERY;
       } else if (petCount > 1) {
@@ -2818,10 +3014,10 @@ static void settingsTap(int x, int y) {
         saveCfg();
       }
       break;
-    case 6:
+    case 7:
       bleResetLink();
       break;
-    case 7: goHome(); return;
+    case 8: goHome(); return;
   }
   dirty = true;
 }
@@ -3114,27 +3310,44 @@ void loop() {
 
     float mv = hypotf((float)(tx[0] - startX), (float)(ty[0] - startY));
     if (mv > maxMove) maxMove = mv;
+    // Usage bars: horizontal swipe anywhere flips usage pages (never jumps to chats/PRs).
+    if (screen == BARS && tapValid && !swiped && !slide.on) {
+      int dx = tx[0] - startX, dy = ty[0] - startY;
+      if (abs(dx) > 32 && abs(dx) * 2 > abs(dy) * 3) {
+        int n;
+        portENTER_CRITICAL(&dataMux);
+        n = data.n;
+        portEXIT_CRITICAL(&dataMux);
+        int pages = pageCount(n);
+        if (pages > 1) {
+          if (dx < 0 && usagePage + 1 < pages) { usagePage++; dirty = true; }
+          else if (dx > 0 && usagePage > 0) { usagePage--; dirty = true; }
+        }
+        swiped = true;
+        tapValid = false;
+      }
+    }
     if (tapValid && !swiped && !slide.on) {
       int dx = tx[0] - startX, dy = ty[0] - startY, dir = 0;
+      bool isList = (screen == TLIST || screen == PRS || screen == DETAIL || screen == SETTINGS || screen == THREADS);
       if (cfg.glassUi) {
         // High-sensitivity full-screen swipe (works from ANYWHERE on the round watch face!).
         const int GO = 10;
-        bool isList = (screen == TLIST || screen == PRS || screen == DETAIL);
         if (abs(dx) > GO && abs(dx) > (abs(dy) * 5) / 4) {
           dir = dx < 0 ? 2 : 3;
         } else if (!isList && abs(dy) > GO && abs(dy) > (abs(dx) * 5) / 4) {
           dir = dy > 0 ? 1 : 4;
         } else if (isList) {
           // On scrollable lists, allow edge vertical swipe too
-          if (startY < 75 && dy > GO && dy > 2 * abs(dx)) dir = 1;
-          else if (startY > H - 75 && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+          if (startY < 68 && dy > GO && dy > 2 * abs(dx)) dir = 1;
+          else if (startY > H - 68 && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
         }
       } else {
-        const int EDGE = 90, GO = 14;
-        if (startY < EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
+        const int EDGE = 90, V_EDGE = isList ? 64 : 90, GO = 14;
+        if (startY < V_EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
         else if (startX > W - EDGE && dx < -GO && -dx > 2 * abs(dy)) dir = 2;
         else if (startX < EDGE && dx > GO && dx > 2 * abs(dy)) dir = 3;
-        else if (startY > H - EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+        else if (startY > H - V_EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
       }
       if (dir && beginSlide(dir)) { swiped = true; tapValid = false; zone = -1; }
     }
@@ -3148,7 +3361,7 @@ void loop() {
         dirty = true;
       }
     }
-    bool scrollable = (!cfg.glassUi && screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS;
+    bool scrollable = (!cfg.glassUi && screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS || screen == SETTINGS;
     if (scrollable && tapValid) {
       float dx = tx[0] - CX, dy = ty[0] - CY;
       if (gMode == 1 && dx * dx + dy * dy > 80.0f * 80.0f) {
@@ -3165,7 +3378,7 @@ void loop() {
         lastAng = a;
       } else if (gMode == 2) {
         yAccum += ty[0] - lastY;  // finger up = content up = scroll down
-        const float PX_PER_LINE = 20.0f;
+        const float PX_PER_LINE = (screen == DETAIL || screen == VOICE) ? 20.0f : 36.0f;
         while (yAccum <= -PX_PER_LINE) { scrollBy(1); yAccum += PX_PER_LINE; }
         while (yAccum >= PX_PER_LINE) { scrollBy(-1); yAccum -= PX_PER_LINE; }
       }
@@ -3192,7 +3405,7 @@ void loop() {
         portEXIT_CRITICAL(&dataMux);
         pushGlassEyesOnly(glassEyeParamsFor(td, now, false));
       }
-      else if (screen == HOME && ((cfg.glassUi && !glassFaceMode && abs(startX - CX) < 130 && startY >= 140 && startY <= 290) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) {
+      else if (screen == HOME && ((cfg.glassUi && !glassFaceMode && abs(startX - CX) < 130 && startY >= 140 && startY <= 290) || (!cfg.glassUi && startY >= 356 && startY <= 434 && abs(startX - CX) < 150))) {
         if (cfg.glassUi && !glassFaceMode) {
           int n;
           portENTER_CRITICAL(&dataMux);
@@ -3205,8 +3418,8 @@ void loop() {
         }
         dirty = true;
       }
-      else if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto && startY >= 50 && startY <= 82 && startX >= V_TEXT_X && startX <= V_TEXT_X + V_TEXT_W) {
-        threadsReturn = VOICE; thrScroll = 0; screen = THREADS; dirty = true;  // tap the title: change the chat
+      else if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto && startY >= 56 && startY <= 90 && startX >= V_TEXT_X && startX <= V_TEXT_X + V_TEXT_W) {
+        threadsReturn = VOICE; thrScroll = 0; screen = THREADS; forceFullFlush = true; dirty = true;  // tap the title: change the chat
       }
     }
     if (slide.on && !slide.settling) releaseSlide();
@@ -3279,8 +3492,8 @@ void loop() {
         n = data.n;
         portEXIT_CRITICAL(&dataMux);
         int pages = pageCount(n);
-        if (screen == THREADS) { screen = threadsReturn; dirty = true; }
-        else if (screen == DETAIL) screen = TLIST;
+        if (screen == THREADS) { screen = threadsReturn; forceFullFlush = true; dirty = true; }
+        else if (screen == DETAIL) { screen = TLIST; forceFullFlush = true; }
         else if (screen == HOME) { screen = BARS; usagePage = 0; }
         else if (screen == BARS && usagePage + 1 < pages) usagePage++;
         else { if (screen == SETUP) stopBtSetup(); screen = HOME; }
@@ -3306,7 +3519,7 @@ void loop() {
       if (e.longPress) {
         wake();
         if (screen == SETTINGS || screen == SETUP) { if (screen == SETUP) stopBtSetup(); goHome(); }
-        else { screen = SETTINGS; dirty = true; }
+        else { setScroll = 0; screen = SETTINGS; dirty = true; }
         pwrWokeMs = now;
       } else if (e.shortPress) {
         wake();
@@ -3496,7 +3709,7 @@ void loop() {
     dirty = false;
     lastDrawMs = now ? now : 1;
     drawStatic();
-  } else if (cfg.glassUi && glassIsReady() && power == AWAKE && !touchDown) {
+  } else if (usesGlassFrame(screen) && power == AWAKE && !touchDown) {
     // Smooth Liquid Glass animation while never starving touch or swipe gestures!
     static uint32_t lastGlassMs = 0;
     uint32_t cadence = (pttHeld || screen == VOICE || screen == SETUP || (screen == HOME && glassFaceMode)) ? 16 : 30;
