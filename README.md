@@ -11,11 +11,12 @@ T3 Code Server(s)  <--WS/RPC-->  GlassCode (Mobile)  <--BLE GATT-->  Tama3code (
 
 ## Parts
 - `firmware/` PlatformIO (Arduino + NimBLE-Arduino) firmware:
+  - **Liquid Glass UI** (default, ~60 FPS partial-update bevel renderer): precomputed polar edge-refraction + RGB chromatic aberration LUT, 4-bit antialiased Inter typography, SDF vector icons, luminous aurora waveform, and smooth edge-refracting swipe transitions
+  - **Pixel Pet UI** (optional theme via `Settings -> Theme: Pixel`): classic animated Codex pet display
   - BLE GATT server (`Tama3code-XXXX`, MTU 517, service `7a6d0001-3c0d-4e5a-9b1f-54616d613301`)
   - Stabilized AXP2101 battery monitor (LiPo OCV curve + charging/display load compensation + median/EMA + monotonic clamp + NVS persistence)
-  - Usage rings, pet animation, touch, edge slides, chats, pull requests, sleep, buttons
 - `bridge/` Optional Node script for USB serial development (`node bridge/bridge.mjs --serial /dev/cu.usbmodemXXXX`).
-- `tools/` Fetch pets from codex-pets.net and pack their spritesheets (zlib RGB565) for the `pet` partition.
+- `tools/` Font rasterizer (`gen_glass_fonts.py`), macOS/Linux Liquid Glass host simulator (`glass_sim.cpp`), and Codex pet asset packer for Pixel mode.
 
 ## Quick start
 ```sh
@@ -36,7 +37,8 @@ tools/flash_pet.sh                                 # flash pet.bin to the `pet` 
 When connected over USB (`115200` baud):
 - `@@BAT` — print raw/median/compensated voltage, AXP2101 gauge %, stabilized %, and charger flags
 - `@@BLE` — print BLE device name, connection/subscription state, negotiated MTU, and RX/TX byte counts
-- `@@MEM`, `@@PERF`, `@@GO <screen>`, `@@PET <index>`, `@@NAP <sec>`
+- `@@THEME glass|pixel` — switch between Liquid Glass minimal UI and classic Pixel Pet UI
+- `@@MEM`, `@@PERF`, `@@GO home|bars|settings|setup|battery|tlist|prs`, `@@PET <index>`, `@@NAP <sec>`
 
 ## Controls
 - Touch: wake; pet = jump; the info lines at the bottom (reset time / battery / link) = next limit;

@@ -10,6 +10,7 @@
 #include "TouchDrvCSTXXX.hpp"
 #include "battery.h"
 #include "ble_link.h"
+#include "glass_fx.h"
 #include "mic.h"
 #include "pin_config.h"
 
@@ -296,7 +297,8 @@ struct Settings {
   uint8_t bright = 1;  // index into BRIGHTS
   uint8_t sleep = 2;   // index into SLEEP_S (screen-off time), default 15 s
   bool voiceAuto = false;  // false: recognised text waits for approval; true: sends after a countdown
-  uint8_t pet = 0;         // which pet of the pack
+  bool glassUi = true;     // true: Liquid Glass minimal UI; false: classic Pixel pet UI
+  uint8_t pet = 0;         // which pet of the pack (Pixel theme only)
 };
 static Settings cfg;
 static SemaphoreHandle_t cfgMtx;
@@ -312,6 +314,7 @@ static void loadCfg() {
   cfg.bright = prefs.getUChar("bri", 1);
   cfg.sleep = prefs.getUChar("slp2", 2);
   cfg.voiceAuto = prefs.getBool("vauto", false);
+  cfg.glassUi = prefs.getBool("glass", true);
   cfg.pet = prefs.getUChar("pet", 0);
   prefs.end();
   if (cfg.bright >= 3) cfg.bright = 1;
@@ -323,13 +326,14 @@ static void saveCfg() {
   prefs.putUChar("bri", cfg.bright);
   prefs.putUChar("slp2", cfg.sleep);
   prefs.putBool("vauto", cfg.voiceAuto);
+  prefs.putBool("glass", cfg.glassUi);
   prefs.putUChar("pet", cfg.pet);
   prefs.end();
   xSemaphoreGive(cfgMtx);
 }
 
 // ---------------------------------------------------------------- screens
-enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS, TLIST, DETAIL, PRS };  // TLIST/DETAIL: chats, PRS: pull requests
+enum Screen { HOME, BARS, SETTINGS, SETUP, VOICE, THREADS, TLIST, DETAIL, PRS, BATTERY };  // TLIST/DETAIL: chats, PRS: pull requests
 static Screen threadsReturn = SETTINGS;  // where the chat picker returns to
 static int thrScroll = 0;
 static Screen screen = HOME;
@@ -568,20 +572,14 @@ static String btStatusLine() {
 }
 static void drawSettings() {
   pt("SETTINGS", CX, 34, 2, P_WHITE);
-  char sendToLabel[16] = "latest";
-  {
-    portENTER_CRITICAL(&dataMux);
-    if (!strcmp(data.target, "new")) strlcpy(sendToLabel, "new chat", sizeof sendToLabel);
-    else if (strcmp(data.target, "latest")) strlcpy(sendToLabel, "chosen", sizeof sendToLabel);
-    portEXIT_CRITICAL(&dataMux);
-  }
   char rows[SET_ROWS][32];
   snprintf(rows[0], 32, "Bluetooth setup");
-  snprintf(rows[1], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
-  snprintf(rows[2], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
-  snprintf(rows[3], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
-  snprintf(rows[4], 32, "Send to: %s", sendToLabel);
-  snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
+  snprintf(rows[1], 32, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel");
+  snprintf(rows[2], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
+  snprintf(rows[3], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
+  snprintf(rows[4], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
+  if (cfg.glassUi) snprintf(rows[5], 32, "Battery status");
+  else snprintf(rows[5], 32, "Pet: %s", pet.ok ? pet.name : "-");
   snprintf(rows[6], 32, "Reset BT link");
   snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
@@ -838,11 +836,368 @@ static void drawVoice() {
   }
 }
 
-static uint32_t perfStaticUs = 0, perfFlushUs = 0, perfPetUs = 0;
+static uint32_t perfStaticUs = 0, perfFlushUs = 0, perfPetUs = 0, perfGlassUs = 0;
+static uint16_t *shown = nullptr, *bandBuf = nullptr;
+static void drawGlassChatList(const Data &d);
+static void drawGlassPrs(const Data &d);
+
+// ---------------------------------------------------------------- Liquid Glass UI screens
+static const uint16_t G_WHITE = glassRgb565(245, 248, 255);
+static const uint16_t G_DIM = glassRgb565(138, 150, 172);
+static const uint16_t G_MINT = glassRgb565(72, 238, 185);
+static const uint16_t G_BLUE = glassRgb565(92, 168, 255);
+static const uint16_t G_AMBER = glassRgb565(250, 185, 82);
+static const uint16_t G_CORAL = glassRgb565(248, 102, 98);
+static const uint16_t G_PILL = glassRgb565(22, 27, 38);
+static const uint16_t G_PILL_HI = glassRgb565(30, 40, 58);
+static const uint16_t G_BORDER = glassRgb565(76, 94, 126);
+
+static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
+  GlassFrameParams p;
+  p.timeSec = now * 0.001f;
+  p.gaugeFrac = -1.0f;
+  p.waveAmp = 0.0f;
+  p.pulse = 0.0f;
+  p.refractStrength = 255;
+
+  if (holdFrac >= 0.0f) {
+    p.mood = GLASS_IDLE;
+    p.gaugeFrac = holdFrac;
+    return p;
+  }
+  if (pttHeld || (screen == VOICE && vs == V_REC)) {
+    p.mood = GLASS_ACTIVE;
+    float lvl = (float)micLevel() / 10000.0f;
+    p.waveAmp = constrain(0.42f + lvl * 0.58f, 0.42f, 1.0f);
+    p.pulse = constrain(lvl, 0.0f, 1.0f);
+    return p;
+  }
+  if (screen == SETUP) {
+    p.mood = bleIsSubscribed() ? GLASS_DONE : GLASS_PAIRING;
+    p.pulse = 0.25f;
+    return p;
+  }
+  if (screen == VOICE) {
+    if (vs == V_UP || vs == V_SENDING) {
+      p.mood = GLASS_ACTIVE;
+      p.waveAmp = 0.55f;
+      p.pulse = 0.35f;
+    } else if (vs == V_DONE) {
+      p.mood = GLASS_DONE;
+      p.pulse = 0.4f;
+    } else if (vs == V_ERR) {
+      p.mood = GLASS_ERROR;
+    } else {
+      p.mood = GLASS_IDLE;
+      if (vs == V_TEXT && cfg.voiceAuto) {
+        float left = 1.0f - (float)(now - vsMs) / VOICE_CONFIRM_MS;
+        p.gaugeFrac = left < 0.0f ? 0.0f : left;
+      }
+    }
+    return p;
+  }
+  if (screen == BATTERY || (chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS)) {
+    p.mood = batCharging ? GLASS_ACTIVE : (vbusIn && batPct >= 95 ? GLASS_DONE : GLASS_IDLE);
+    return p;
+  }
+  if (screen == HOME) {
+    if (!strcmp(d.activity, "waiting")) p.mood = GLASS_WAITING;
+    else if (!strcmp(d.activity, "running")) { p.mood = GLASS_ACTIVE; p.pulse = 0.35f; }
+    else if (!strcmp(d.activity, "failed")) p.mood = GLASS_ERROR;
+    else if (!strcmp(d.activity, "done")) p.mood = GLASS_DONE;
+    else p.mood = GLASS_IDLE;
+
+    if (d.n > 0) {
+      const Item &a = d.items[sel % d.n];
+      if (a.used >= 0) p.gaugeFrac = constrain(dispLeft / 100.0f, 0.0f, 1.0f);
+    }
+    return p;
+  }
+  p.mood = GLASS_IDLE;
+  return p;
+}
+
+static void drawGlassBattery() {
+  bool full = vbusIn && !batCharging && batPct >= 95;
+  uint16_t fillC = batCharging ? G_BLUE : full ? G_MINT : batPct > 20 ? G_WHITE : G_CORAL;
+  if (batPresent) {
+    glassDrawIconBattery(bg, CX, 174, 1.25f, batPct, batCharging, glassRgb565(185, 198, 220), fillC);
+    char pc[12];
+    if (full) snprintf(pc, sizeof pc, "100%%");
+    else snprintf(pc, sizeof pc, "%d%%", batPct);
+    glassDrawTextCentered(bg, GLASS_FONT_HERO, pc, CX, 250, G_WHITE);
+    const char *sub = batCharging ? "Charging" : full ? "Fully charged" : vbusIn ? "USB power" : "On battery";
+    glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 316, batCharging ? G_BLUE : full ? G_MINT : G_DIM, 1);
+  } else {
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, vbusIn ? "USB Power" : "No Battery", CX, CY, G_WHITE);
+  }
+}
+
+static void drawGlassHome(const Data &d) {
+  uint32_t now = millis();
+  if (pttHeld) {
+    glassDrawText(bg, GLASS_FONT_SMALL, "Listening", CX, 344, G_DIM, 1);
+    return;
+  }
+  if (chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS) {
+    drawGlassBattery();
+    return;
+  }
+  if (d.n == 0) {
+    if (bleIsConnected()) {
+      glassDrawIconMic(bg, CX, 178, 1.25f, G_WHITE);
+      glassDrawTextCentered(bg, GLASS_FONT_TITLE, d.ok ? "No limits" : "Syncing", CX, 248, G_WHITE);
+      glassDrawText(bg, GLASS_FONT_SMALL, "GlassCode connected", CX, 294, G_BLUE, 1);
+    } else {
+      glassDrawIconBluetooth(bg, CX, 174, 42.0f, G_WHITE);
+      glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Pair in GlassCode", CX, 246, G_WHITE);
+      glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 294, G_BLUE, 1);
+    }
+    char meta[24];
+    if (batPresent) snprintf(meta, sizeof meta, "%s %d%%", batCharging ? "CHG" : "BAT", batPct);
+    else snprintf(meta, sizeof meta, "USB");
+    glassDrawText(bg, GLASS_FONT_SMALL, meta, CX, 352, G_DIM, 1);
+    return;
+  }
+
+  sel %= d.n;
+  const Item &a = d.items[sel];
+  bool na = a.used < 0;
+  char nm[40], pc[12], rem[24], bot[36];
+  if (a.label[0]) snprintf(nm, sizeof nm, "%s · %s", a.name, a.label);
+  else snprintf(nm, sizeof nm, "%s", a.name);
+  if (na) snprintf(pc, sizeof pc, "--");
+  else snprintf(pc, sizeof pc, "%d%%", (int)(dispLeft + 0.5f));
+  if (na) snprintf(bot, sizeof bot, "Unavailable");
+  else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "Resets in %s", rem); }
+
+  glassDrawText(bg, GLASS_FONT_BODY, nm, CX, 152, G_DIM, 1);
+  uint16_t pctCol = na ? G_DIM : dispLeft > 25 ? G_WHITE : dispLeft > 10 ? G_AMBER : G_CORAL;
+  glassDrawTextCentered(bg, GLASS_FONT_HERO, pc, CX, CY - 4, pctCol);
+  glassDrawText(bg, GLASS_FONT_BODY, holdFrac >= 0 ? "Hold for settings" : bot, CX, 304,
+                holdFrac >= 0 ? G_WHITE : G_DIM, 1);
+
+  bool ok = linkFresh();
+  bool btOnly = !ok && bleIsConnected();
+  uint16_t dotC = ok ? G_MINT : btOnly ? G_BLUE : G_CORAL;
+  char meta[32];
+  const char *linkStr = ok ? (dataSrc == 1 ? "USB" : "BLE") : btOnly ? "BLE" : "Offline";
+  if (batPresent) snprintf(meta, sizeof meta, "%s · %d%%", linkStr, batPct);
+  else snprintf(meta, sizeof meta, "%s · USB", linkStr);
+  int mw = glassMeasureText(GLASS_FONT_SMALL, meta);
+  glassDrawDot(bg, (float)(CX - mw / 2 - 10), 344.0f, 3.8f, dotC);
+  glassDrawText(bg, GLASS_FONT_SMALL, meta, CX + 6, 349, G_DIM, 1);
+
+  int n = d.n > 8 ? 8 : d.n, gap = 12, x0 = CX - (n - 1) * gap / 2;
+  for (int i = 0; i < n; i++) {
+    glassDrawDot(bg, (float)(x0 + i * gap), 382.0f, i == sel ? 3.2f : 2.4f,
+                 i == sel ? G_WHITE : glassRgb565(64, 72, 88));
+  }
+}
+
+static void drawGlassSetup() {
+  if (bleIsSubscribed()) {
+    glassDrawIconCheck(bg, CX, 168, 52.0f, G_MINT);
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Connected", CX, 240, G_WHITE);
+    char sub[36];
+    snprintf(sub, sizeof sub, "%s · MTU %u", bleDeviceName(), (unsigned)bleMtu());
+    glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 294, G_DIM, 1);
+    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to return", CX, 356, G_DIM, 1);
+    return;
+  }
+  glassDrawIconBluetooth(bg, CX, 164, 46.0f, G_WHITE);
+  glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Ready to", CX, 232, G_WHITE);
+  glassDrawTextCentered(bg, GLASS_FONT_TITLE, "pair", CX, 272, G_WHITE);
+  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 330, G_BLUE, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, bleIsConnected() ? "Handshaking..." : "GlassCode > Settings",
+                CX, 360, G_DIM, 1);
+}
+
+static void drawGlassBars(const Data &d) {
+  glassDrawText(bg, GLASS_FONT_SMALL, "USAGE LIMITS", CX, 78, G_DIM, 1);
+  if (d.n == 0) {
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "No data", CX, CY, G_DIM);
+    return;
+  }
+  const int BX = 96, BW = 274;
+  int first = usagePage * 5;
+  for (int r = 0; r < 5 && first + r < d.n; r++) {
+    const Item &it = d.items[first + r];
+    int y = 104 + r * 56;
+    bool na = it.used < 0;
+    float left = leftOf(it);
+    char nm[40], pc[12], rem[24];
+    if (it.label[0]) snprintf(nm, sizeof nm, "%s · %s", it.name, it.label);
+    else snprintf(nm, sizeof nm, "%s", it.name);
+    if (na) snprintf(pc, sizeof pc, "--");
+    else snprintf(pc, sizeof pc, "%d%%", (int)(left + 0.5f));
+
+    uint16_t fcL = na ? G_DIM : left > 40 ? G_BLUE : left > 18 ? G_AMBER : G_CORAL;
+    uint16_t fcR = na ? G_DIM : left > 40 ? G_MINT : left > 18 ? glassRgb565(255, 220, 120) : G_AMBER;
+    glassDrawText(bg, GLASS_FONT_BODY, nm, BX, y + 16, G_WHITE, 0);
+    glassDrawText(bg, GLASS_FONT_BODY, pc, BX + BW, y + 16, na ? G_DIM : fcR, 2);
+    glassDrawProgressPill(bg, BX, y + 24, BW, 10, na ? 0.0f : left / 100.0f, G_PILL, fcL, fcR);
+    if (!na) {
+      remainOf(it, rem, sizeof rem);
+      char rs[32];
+      snprintf(rs, sizeof rs, "Resets %s", rem);
+      glassDrawText(bg, GLASS_FONT_SMALL, rs, BX + BW, y + 50, G_DIM, 2);
+    }
+  }
+  int pages = (d.n + 4) / 5;
+  if (pages > 1) {
+    int gap = 12, x0 = CX - (pages - 1) * gap / 2;
+    for (int i = 0; i < pages; i++) {
+      glassDrawDot(bg, (float)(x0 + i * gap), 392.0f, 3.0f,
+                   i == usagePage ? G_WHITE : glassRgb565(64, 72, 88));
+    }
+  }
+}
+
+static void drawGlassSettings() {
+  glassDrawText(bg, GLASS_FONT_SMALL, "SETTINGS", CX, 46, G_DIM, 1);
+  char rows[SET_ROWS][32];
+  snprintf(rows[0], 32, "Bluetooth setup");
+  snprintf(rows[1], 32, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel");
+  snprintf(rows[2], 32, "Sleep: %s", SLEEP_NAMES[cfg.sleep]);
+  snprintf(rows[3], 32, "Bright: %s", BRIGHT_NAMES[cfg.bright]);
+  snprintf(rows[4], 32, "Voice: %s", cfg.voiceAuto ? "auto send" : "approve");
+  snprintf(rows[5], 32, "Battery: %d%%", batPct);
+  snprintf(rows[6], 32, "Reset BT link");
+  snprintf(rows[7], 32, "Back");
+  for (int i = 0; i < SET_ROWS; i++) {
+    int y = SET_Y0 + i * SET_PITCH;
+    bool highlight = (i == 0 || i == 1);
+    glassDrawPill(bg, SET_X, y, SET_W, SET_H, 12, highlight ? G_PILL_HI : G_PILL,
+                  i == SET_ROWS - 1 ? glassRgb565(56, 62, 76) : G_BORDER, 140);
+    glassDrawText(bg, GLASS_FONT_BODY, rows[i], SET_X + 18, y + 23, G_WHITE, 0);
+  }
+  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 404, G_DIM, 1);
+}
+
+static void drawGlassVoice() {
+  if (vs == V_REC) {
+    glassDrawText(bg, GLASS_FONT_SMALL, "Listening", CX, 344, G_DIM, 1);
+    return;
+  }
+  if (vs == V_UP || vs == V_SENDING) {
+    glassDrawText(bg, GLASS_FONT_BODY, vs == V_UP ? "Transcribing..." : "Sending...", CX, 342, G_WHITE, 1);
+    return;
+  }
+  if (vs == V_DONE) {
+    glassDrawIconCheck(bg, CX, CY, 56.0f, G_MINT);
+    return;
+  }
+  if (vs == V_ERR) {
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Voice Error", CX, CY - 24, G_CORAL);
+    glassDrawText(bg, GLASS_FONT_SMALL, vErr, CX, CY + 24, G_DIM, 1);
+    return;
+  }
+  if (vs != V_TEXT) return;
+
+  char to[96], tl[96];
+  snprintf(to, sizeof to, "> %s", vTo);
+  fitLine(to, vRun ? V_TEXT_W - 52 : V_TEXT_W, tl, sizeof tl);
+  jt(tl, V_TEXT_X, 58, G_DIM);
+  if (vRun) jt("作業中", V_TEXT_X + V_TEXT_W - 44, 58, G_AMBER);
+  cv->drawFastHLine(V_TEXT_X, 78, V_TEXT_W, G_PILL_HI);
+  for (int r = 0; r < V_VISIBLE; r++) {
+    int li = vScroll + r;
+    if (li >= vNLines) break;
+    char line[160];
+    int l = vLineLen[li] < 159 ? vLineLen[li] : 159;
+    memcpy(line, vText + vLineStart[li], l);
+    line[l] = 0;
+    jt(line, V_TEXT_X, V_TEXT_Y + r * JP_LINE_H, G_WHITE);
+  }
+  if (cfg.voiceAuto) {
+    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to cancel", CX, 402, G_DIM, 1);
+  } else if (vRun) {
+    glassDrawPill(bg, BTN3_X[0], BTN_Y, BTN3_W, BTN_H, 12, G_PILL, G_CORAL, 180);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Cancel", BTN3_X[0] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+    glassDrawPill(bg, BTN3_X[1], BTN_Y, BTN3_W, BTN_H, 12, glassRgb565(24, 72, 58), G_MINT, 180);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Queue", BTN3_X[1] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+    glassDrawPill(bg, BTN3_X[2], BTN_Y, BTN3_W, BTN_H, 12, glassRgb565(78, 52, 24), G_AMBER, 180);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Steer", BTN3_X[2] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+  } else {
+    glassDrawPill(bg, BTN_CANCEL_X, BTN_Y, BTN_W, BTN_H, 12, G_PILL, G_CORAL, 180);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Cancel", BTN_CANCEL_X + BTN_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+    glassDrawPill(bg, BTN_SEND_X, BTN_Y, BTN_W, BTN_H, 12, glassRgb565(24, 72, 58), G_MINT, 180);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Send", BTN_SEND_X + BTN_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+  }
+}
+
+static void pushGlassFull(const uint16_t *srcLe, const GlassFrameParams &p) {
+  uint32_t t0 = micros();
+  glassBeginFrame(p);
+  for (int y = 0; y < H; y += 8) {
+    int y1 = y + 8 < H ? y + 8 : H;
+    int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+    int x0 = rowX0[yc], w = rowX1[yc] - x0;
+    if (w <= 0) continue;
+    glassRenderBand(y, y1 - y, x0, w, srcLe, bandBuf);
+    gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+  }
+  perfGlassUs = micros() - t0;
+}
+
+// Fast partial DMA update: redraws only the outer glass bezel (top/bottom caps + left/right rims)
+// while static center content stays untouched in the CO5300 panel GRAM (~60 FPS).
+static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
+  uint32_t t0 = micros();
+  glassBeginFrame(p);
+  for (int y = 0; y < H; y += 8) {
+    int y1 = y + 8 < H ? y + 8 : H;
+    int h = y1 - y;
+    int minGx0 = W, maxGx1 = 0, maxFx0 = 0, minFx1 = W;
+    bool hasFlat = true;
+    for (int r = y; r < y1; r++) {
+      int gx0, fx0, fx1, gx1;
+      glassRowSpans(r, gx0, fx0, fx1, gx1);
+      if (gx0 < minGx0) minGx0 = gx0;
+      if (gx1 > maxGx1) maxGx1 = gx1;
+      if (fx0 >= fx1) {
+        hasFlat = false;
+      } else {
+        if (fx0 > maxFx0) maxFx0 = fx0;
+        if (fx1 < minFx1) minFx1 = fx1;
+      }
+    }
+    if (minGx0 >= maxGx1) continue;
+    if (!hasFlat || maxFx0 >= minFx1 - 4) {
+      int x0 = minGx0 & ~1;
+      int x1 = (maxGx1 + 1) & ~1;
+      if (x1 > W) x1 = W;
+      int w = x1 - x0;
+      if (w > 0) {
+        glassRenderBand(y, h, x0, w, srcLe, bandBuf);
+        gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, h);
+      }
+    } else {
+      // Left rim strip
+      int lx0 = minGx0 & ~1;
+      int lx1 = (maxFx0 + 1) & ~1;
+      int lw = lx1 - lx0;
+      if (lw > 0) {
+        glassRenderBand(y, h, lx0, lw, srcLe, bandBuf);
+        gfx->draw16bitBeRGBBitmap(lx0, y, bandBuf, lw, h);
+      }
+      // Right rim strip
+      int rx0 = minFx1 & ~1;
+      int rx1 = (maxGx1 + 1) & ~1;
+      if (rx1 > W) rx1 = W;
+      int rw = rx1 - rx0;
+      if (rw > 0) {
+        glassRenderBand(y, h, rx0, rw, srcLe, bandBuf);
+        gfx->draw16bitBeRGBBitmap(rx0, y, bandBuf, rw, h);
+      }
+    }
+  }
+  perfGlassUs = micros() - t0;
+}
 
 // What the panel currently shows of the static layer. Most frames change only the ring, a number or
 // a spinner, so only rows bands that differ are sent (a full 466x466 push takes ~56 ms).
-static uint16_t *shown = nullptr, *bandBuf = nullptr;
 static bool forceFullFlush = true;
 static int shownScreen = -1;
 static void pushSpan(int x0, int x1, int y0, int y1) {  // [x0, x1) x [y0, y1)
@@ -898,6 +1253,21 @@ static void renderLayer() {
   portEXIT_CRITICAL(&dataMux);
 
   cv->fillScreen(C_BLACK);
+  if (cfg.glassUi && glassIsReady()) {
+    switch (screen) {
+      case HOME: drawGlassHome(d); break;
+      case BARS: drawGlassBars(d); break;
+      case SETTINGS: drawGlassSettings(); break;
+      case SETUP: drawGlassSetup(); break;
+      case VOICE: drawGlassVoice(); break;
+      case THREADS: drawThreads(d); break;
+      case TLIST: drawGlassChatList(d); break;
+      case DETAIL: drawDetail(); break;
+      case PRS: drawGlassPrs(d); break;
+      case BATTERY: drawGlassBattery(); break;
+    }
+    return;
+  }
   switch (screen) {
     case HOME: drawHome(d); break;
     case BARS: drawBars(d); if (holdFrac >= 0) drawDial(holdFrac, true, P_WHITE); break;
@@ -908,6 +1278,7 @@ static void renderLayer() {
     case TLIST: drawChatList(d); break;
     case DETAIL: drawDetail(); break;
     case PRS: drawPrs(d); break;
+    case BATTERY: drawGlassBattery(); break;
   }
   if (pttHeld && screen == DETAIL) drawDial(1.0f, true, P_ORANGE);  // talking to this chat
 }
@@ -917,6 +1288,19 @@ static void drawStatic() {
   uint32_t t0 = micros();
   renderLayer();
   uint32_t t1 = micros();
+  if (cfg.glassUi && glassIsReady()) {
+    static Data gd;
+    portENTER_CRITICAL(&dataMux);
+    gd = data;
+    portEXIT_CRITICAL(&dataMux);
+    if (pageA) memcpy(pageA, bg, W * H * 2);  // Glass slides read LE RGB565 directly from pageA/pageB
+    pushGlassFull(bg, glassParamsFor(gd, millis()));
+    perfFlushUs = micros() - t1;
+    perfStaticUs = micros() - t0;
+    shownScreen = screen;
+    forceFullFlush = false;
+    return;
+  }
   if (shown && !forceFullFlush && screen == shownScreen) {
     flushDiff();
     perfFlushUs = micros() - t1;
@@ -1411,6 +1795,52 @@ static void drawPrs(const Data &d) {
   drawScrollBar(PICK_X + PICK_W + 8, PR_Y0, PR_ROWS * PR_PITCH - 6, prScroll, d.nPr, PR_ROWS);
 }
 
+static void drawGlassChatList(const Data &d) {
+  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 46, G_DIM, 1);
+  if (!d.nThr) {
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No chats" : "Offline", CX, CY, G_DIM);
+    return;
+  }
+  for (int r = 0; r < PICK_ROWS; r++) {
+    int idx = listScroll + r;
+    if (idx >= d.nThr) break;
+    const Data::Thr &th = d.thr[idx];
+    int y = PICK_Y0 + r * PICK_PITCH;
+    glassDrawPill(bg, PICK_X, y, PICK_W, PICK_H, 12, th.run ? G_PILL_HI : G_PILL,
+                  th.run ? G_BLUE : G_BORDER, 150);
+    glassDrawDot(bg, (float)(PICK_X + 14), (float)(y + PICK_H / 2), 3.6f, th.run ? G_BLUE : G_DIM);
+    char t[160];
+    fitLine(th.title[0] ? th.title : "(untitled)", PICK_W - (th.run ? 82 : 34), t, sizeof t);
+    jt(t, PICK_X + 26, y + 10, G_WHITE);
+    if (th.run) jt("作業中", PICK_X + PICK_W - 52, y + 10, G_BLUE);
+  }
+  glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 404, G_DIM, 1);
+}
+
+static void drawGlassPrs(const Data &d) {
+  glassDrawText(bg, GLASS_FONT_SMALL, "PULL REQUESTS", CX, 46, G_DIM, 1);
+  if (!d.nPr) {
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No open PRs" : "Offline", CX, CY, G_DIM);
+    return;
+  }
+  for (int r = 0; r < PR_ROWS; r++) {
+    int idx = prScroll + r;
+    if (idx >= d.nPr) break;
+    const Data::Pr &p = d.prs[idx];
+    int y = PR_Y0 + r * PR_PITCH;
+    const char *word = p.conflict ? "conflict" : !strcmp(p.chk, "failing") ? "CI fail" : !strcmp(p.chk, "pending") ? "CI ..." : !strcmp(p.chk, "passing") ? "CI ok" : !strcmp(p.chk, "draft") ? "draft" : "";
+    uint16_t c = p.conflict || !strcmp(p.chk, "failing") ? G_CORAL : !strcmp(p.chk, "pending") ? G_AMBER : !strcmp(p.chk, "passing") ? G_MINT : G_DIM;
+    glassDrawPill(bg, PICK_X, y, PICK_W, PR_H, 12, G_PILL, c, 150);
+    char t[200], m[48];
+    fitLine(p.title, PICK_W - 24, t, sizeof t);
+    jt(t, PICK_X + 14, y + 5, G_WHITE);
+    snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? " review" : "");
+    fitLine(m, PICK_W - 92, t, sizeof t);
+    jt(t, PICK_X + 14, y + 25, G_DIM);
+    if (word[0]) jt(word, PICK_X + PICK_W - 70, y + 25, c);
+  }
+}
+
 // ---------------------------------------------------------------- main
 // ---------------------------------------------------------------- crash report
 // Why the chip last restarted, plus the panic's task and backtrace from the core dump in flash
@@ -1475,6 +1905,7 @@ void setup() {
 
   petInit(cfg.pet);
   Serial.printf("pet: %s (%u in pack)\n", pet.ok ? pet.name : "missing (flash firmware/data/pet.bin to the 'pet' partition)", (unsigned)petCount);
+  Serial.printf("glass: %s (theme=%s)\n", glassInit() ? "ok" : "FAILED", cfg.glassUi ? "Glass" : "Pixel");
   lastActiveMs = millis();
   bleInit();
 }
@@ -1501,6 +1932,7 @@ static Screen edgeTarget(int dir) {
     case DETAIL: return dir == 3 ? TLIST : DETAIL;
     case PRS: return dir == 2 ? HOME : PRS;
     case SETTINGS: return dir == 4 ? HOME : SETTINGS;
+    case BATTERY: return dir == 4 ? HOME : dir == 1 ? SETTINGS : BATTERY;
     default: return screen;
   }
 }
@@ -1539,6 +1971,26 @@ static void slideRow(int r, int x0, int w, int px, uint16_t *out) {
 // Send a frame in 8-row bands, each as wide as its widest row inside the glass (the corners outside
 // the round glass are never sent; the band's row nearest the centre is its widest).
 static void pushSlideFrame(int px) {
+  if (cfg.glassUi && glassIsReady()) {
+    static Data sd;
+    portENTER_CRITICAL(&dataMux);
+    sd = data;
+    portEXIT_CRITICAL(&dataMux);
+    GlassFrameParams p = glassParamsFor(sd, millis());
+    p.gaugeFrac = -1.0f;  // clean full crystal ring during edge-refracting page transitions
+    p.waveAmp = 0.0f;
+    p.pulse = 0.25f;
+    glassBeginFrame(p);
+    for (int y = 0; y < H; y += 8) {
+      int y1 = y + 8 < H ? y + 8 : H;
+      int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+      int x0 = rowX0[yc], w = rowX1[yc] - x0;
+      if (w <= 0) continue;
+      glassRenderSlideBand(y, y1 - y, x0, w, pageA, pageB, slide.axis, slide.sign, px, bandBuf);
+      gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+    }
+    return;
+  }
   for (int y = 0; y < H; y += 8) {
     int y1 = y + 8 < H ? y + 8 : H;
     int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
@@ -1565,6 +2017,22 @@ static Screen preTo = HOME;
 static bool preReady = false;
 static void prerenderSlide(Screen to) {
   Screen from = screen;
+  if (cfg.glassUi && glassIsReady()) {
+    memcpy(pageA, bg, W * H * 2);  // Glass slides keep raw LE RGB565 in pageA/pageB
+    prepareScreen(to);
+    screen = to;
+    uint32_t r0 = micros();
+    renderLayer();
+    perfRenderUs = micros() - r0;
+    r0 = micros();
+    memcpy(pageB, bg, W * H * 2);
+    perfCapUs = micros() - r0;
+    screen = from;
+    preTo = to;
+    preReady = true;
+    dirty = true;
+    return;
+  }
   addPet(pageA);  // pageA mirrors the panel except the pet (drawn on its own): add it while bg is still ours
   prepareScreen(to);
   screen = to;
@@ -1679,12 +2147,18 @@ static void settingsTap(int x, int y) {
   if (row < 0 || row >= SET_ROWS || (y - SET_Y0) % SET_PITCH > SET_H) return;
   switch (row) {
     case 0: startBtSetup(); screen = SETUP; break;
-    case 1: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
-    case 2: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
-    case 3: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
-    case 4: threadsReturn = SETTINGS; thrScroll = 0; screen = THREADS; break;
-    case 5:  // next pet in the pack
-      if (petCount > 1) {
+    case 1:
+      cfg.glassUi = !cfg.glassUi;
+      saveCfg();
+      forceFullFlush = true;
+      break;
+    case 2: cfg.sleep = (cfg.sleep + 1) % N_SLEEP; saveCfg(); break;
+    case 3: cfg.bright = (cfg.bright + 1) % 3; saveCfg(); applyBrightness(); break;
+    case 4: cfg.voiceAuto = !cfg.voiceAuto; saveCfg(); break;
+    case 5:
+      if (cfg.glassUi) {
+        screen = BATTERY;
+      } else if (petCount > 1) {
         int i = petSelect((cfg.pet + 1) % petCount) ? (cfg.pet + 1) % petCount : 0;
         if (i == 0) petSelect(0);
         cfg.pet = i;
@@ -1732,6 +2206,7 @@ void loop() {
         wake();
         if (a.startsWith("detail ")) openDetail(a.substring(7).c_str(), "");
         else if (a == "setup") { startBtSetup(); screen = SETUP; dirty = true; }
+        else if (a == "battery") { if (screen == SETUP) stopBtSetup(); screen = BATTERY; dirty = true; }
         else {
           if (screen == SETUP) stopBtSetup();
           screen = a == "bars" ? BARS : a == "settings" ? SETTINGS : a == "tlist" ? TLIST : a == "prs" ? PRS : HOME;
@@ -1767,6 +2242,15 @@ void loop() {
       }
       else if (line.startsWith("@@CRASH")) printCrash();
       else if (line.startsWith("@@BAT")) battMon.printDebug();
+      else if (line.startsWith("@@THEME ")) {
+        String th = line.substring(8);
+        th.trim();
+        cfg.glassUi = (th != "pixel");
+        saveCfg();
+        forceFullFlush = true;
+        dirty = true;
+        Serial.printf("theme: %s\n", cfg.glassUi ? "Glass" : "Pixel");
+      }
       else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
       else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
         int i = line.substring(6).toInt();
@@ -1780,7 +2264,7 @@ void loop() {
         setPower(SLEEP);
       }
       else if (line.startsWith("@@MEM")) Serial.printf("mem: internal %u (min %u, largest %u), psram %u, naps %lu (%lu by BOOT), ble %d\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned long)napCount, (unsigned long)napGpio, (int)bleIsConnected());
-      else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs);
+      else if (line.startsWith("@@PERF")) Serial.printf("perf: static %lu us (flush %lu us), pet %lu us, glass %lu us\n", (unsigned long)perfStaticUs, (unsigned long)perfFlushUs, (unsigned long)perfPetUs, (unsigned long)perfGlassUs);
       else if (line.startsWith("@@VREC ")) {  // dev: record N seconds from the mic, then run the voice flow
         int sec = constrain(line.substring(7).toInt(), 1, 55);
         micStart();
@@ -1858,11 +2342,14 @@ void loop() {
       if (wasAwake && pageA) { int pd = edgeDirAt(tx[0], ty[0]); if (pd) prerenderSlide(edgeTarget(pd)); }
       if (wasAwake) {
         if (screen == HOME) {
-          float dx = tx[0] - CX, dy = ty[0] - CY;
-          if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
-          else zone = 0;
+          if (!cfg.glassUi) {
+            float dx = tx[0] - CX, dy = ty[0] - CY;
+            if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
+            else zone = 0;
+          }
         } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
         else if (screen == SETUP) { stopBtSetup(); screen = SETTINGS; dirty = true; }
+        else if (screen == BATTERY) { goHome(); }
         else if (screen == VOICE && vs == V_TEXT) {
           if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
           else {
@@ -1919,7 +2406,8 @@ void loop() {
     if (touchDown && tapValid && maxMove < 14) {  // a tap (released without moving)
       if (screen == THREADS) pickTap(startX, startY);
       else if (screen == TLIST) chatListTap(startX, startY);
-      else if (screen == HOME && startY >= 378 && startY <= 452 && abs(startX - CX) < 150) { sel++; dirty = true; }  // info lines: next limit
+      else if (screen == HOME && cfg.glassUi && startY >= 324 && startY <= 368 && abs(startX - CX) < 110) { screen = BATTERY; dirty = true; }  // Glass: tap BLE/battery line -> Battery screen
+      else if (screen == HOME && ((cfg.glassUi && abs(startX - CX) < 130 && startY >= 140 && startY <= 320) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) { sel++; dirty = true; }  // next limit
       else if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto && startY >= 50 && startY <= 82 && startX >= V_TEXT_X && startX <= V_TEXT_X + V_TEXT_W) {
         threadsReturn = VOICE; thrScroll = 0; screen = THREADS; dirty = true;  // tap the title: change the chat
       }
@@ -2161,11 +2649,24 @@ void loop() {
     dirty = false;
     lastDrawMs = now ? now : 1;
     drawStatic();
+  } else if (cfg.glassUi && glassIsReady() && power == AWAKE) {
+    // 60 FPS Liquid Glass rim / waveform animation without redundant static redraws.
+    static uint32_t lastGlassMs = 0;
+    if (now - lastGlassMs >= 16) {
+      lastGlassMs = now;
+      static Data gd;
+      portENTER_CRITICAL(&dataMux);
+      gd = data;
+      portEXIT_CRITICAL(&dataMux);
+      GlassFrameParams gp = glassParamsFor(gd, now);
+      if (gp.waveAmp > 0.015f) pushGlassFull(bg, gp);
+      else pushGlassRimOnly(bg, gp);
+    }
   }
   if (serialUploadPending) {  // the "LISTENING..." frame is already on screen
     serialUploadPending = false;
     uploadSerialInline();
   }
-  if (power == AWAKE) stepAnimation(now, act);  // dimmed: the pet holds still
-  delay(5);
+  if (power == AWAKE && !cfg.glassUi) stepAnimation(now, act);  // dimmed or Glass mode: pet stays off
+  delay(cfg.glassUi ? 1 : 5);
 }
