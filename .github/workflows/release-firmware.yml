@@ -1,0 +1,129 @@
+name: Tama3code Firmware Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/release-firmware.yml'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Firmware version (e.g. 0.2.0)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release assets for tag v<version>'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-firmware:
+    name: Build ESP32-S3 Firmware (amoled175)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve firmware version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            ver="${{ github.event.inputs.version }}"
+            ver="${ver#v}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(grep -E '#define TAMA_FW_VERSION' firmware/src/ble_ota.h | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          ver="${ver:-0.2.0}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${ver}" >> "$GITHUB_OUTPUT"
+          echo "asset=Tama3code-amoled175-v${ver}.bin" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-pio-${{ hashFiles('firmware/platformio.ini', 'firmware/partitions.csv') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade "platformio" "click<8.2"
+
+      - name: Build firmware binary
+        working-directory: firmware
+        env:
+          FW_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          PLATFORMIO_BUILD_FLAGS="-DTAMA_FW_VERSION=\\\"${FW_VERSION}\\\"" pio run -e amoled175
+
+      - name: Package OTA binary & checksums
+        env:
+          FW_VERSION: ${{ steps.meta.outputs.version }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset }}
+        run: |
+          mkdir -p dist
+          cp firmware/.pio/build/amoled175/firmware.bin "dist/${ASSET_NAME}"
+          cp firmware/.pio/build/amoled175/bootloader.bin "dist/Tama3code-amoled175-v${FW_VERSION}-bootloader.bin"
+          cp firmware/.pio/build/amoled175/partitions.bin "dist/Tama3code-amoled175-v${FW_VERSION}-partitions.bin"
+          (cd dist && sha256sum "${ASSET_NAME}" "Tama3code-amoled175-v${FW_VERSION}-bootloader.bin" "Tama3code-amoled175-v${FW_VERSION}-partitions.bin" > SHA256SUMS.txt)
+          size="$(stat -c%s "dist/${ASSET_NAME}")"
+          sha="$(awk '{print $1; exit}' dist/SHA256SUMS.txt)"
+          cat > dist/firmware-manifest.json <<EOF
+          {
+            "version": "${FW_VERSION}",
+            "hw": "amoled175",
+            "asset": "${ASSET_NAME}",
+            "size": ${size},
+            "sha256": "${sha}",
+            "ota": true
+          }
+          EOF
+          cat dist/SHA256SUMS.txt
+          cat dist/firmware-manifest.json
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tama3code-amoled175-v${{ steps.meta.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+          FW_VERSION: ${{ steps.meta.outputs.version }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset }}
+        run: |
+          NOTES="## Tama3code Firmware ${TAG_NAME}
+
+          - **Target**: Waveshare ESP32-S3-Touch-AMOLED-1.75 (\`amoled175\`)
+          - **Wireless OTA asset**: \`${ASSET_NAME}\` (verified via \`SHA256SUMS.txt\`)
+          - **BLE OTA**: Automatic update check & 1-tap wireless flashing from **trine** mobile app.
+          - **First-time upgrade from v0.1.0**: Flash once over USB (\`pio run -t upload\`) to install the dual-OTA partition table (\`ota_0\` + \`ota_1\`). Every future update installs wirelessly over BLE."
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/* --clobber
+          else
+            gh release create "${TAG_NAME}" dist/* \
+              --title "Tama3code ${TAG_NAME}" \
+              --notes "${NOTES}"
+          fi
