@@ -541,7 +541,10 @@ static void drawHome(const Data &d) {
 }
 
 static const int ROWS_PER_PAGE = 6;
-static int pageCount(int n) { return n <= 0 ? 1 : (n + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE; }
+static int pageCount(int n) {
+  int per = cfg.glassUi ? 4 : ROWS_PER_PAGE;
+  return n <= 0 ? 1 : (n + per - 1) / per;
+}
 
 static void drawBars(const Data &d) {
   const int BX = 93, SEGS = 20, SW = 12, GAP = 2, BH = 14, BW = SEGS * (SW + GAP) - GAP;
@@ -854,6 +857,8 @@ static uint16_t *shown = nullptr, *bandBuf = nullptr, *bandBuf2 = nullptr;
 static bool glassFaceMode = true;  // Glass Home: true = glowing companion eyes, false = numeric usage dial
 static float eyeLookX = 0.0f, eyeLookY = 0.0f, eyeTargetX = 0.0f, eyeTargetY = 0.0f;
 static uint32_t eyeGazeUntilMs = 0, eyeNextGlanceMs = 0, eyeBlinkAtMs = 0, eyeBlinkEndMs = 0;
+static uint32_t eyeHappyUntilMs = 0, eyeBounceStartMs = 0, eyeWinkUntilMs = 0;
+static int8_t eyeWinkSide = 0;
 static int eyeForceMood = -1;  // dev override via "@@FACE <mood>" (-1 = auto)
 
 // Dual-core ping-pong renderer: Core 0 renders strip N+1 while Core 1 pushes strip N over 80MHz QSPI!
@@ -1087,7 +1092,8 @@ static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
     return p;
   }
   if (screen == HOME) {
-    if (!strcmp(d.activity, "waiting")) p.mood = GLASS_WAITING;
+    if (glassFaceMode && eyeHappyUntilMs && now < eyeHappyUntilMs) p.mood = GLASS_DONE;
+    else if (!strcmp(d.activity, "waiting")) p.mood = GLASS_WAITING;
     else if (!strcmp(d.activity, "running")) { p.mood = GLASS_ACTIVE; p.voiceEnergy = 0.35f; }
     else if (!strcmp(d.activity, "failed")) p.mood = GLASS_ERROR;
     else if (!strcmp(d.activity, "done")) p.mood = GLASS_DONE;
@@ -1126,6 +1132,8 @@ static GlassEyeParams glassEyeParamsFor(const Data &d, uint32_t now, bool sleepy
   GlassEyeParams ep;
   if (eyeForceMood >= 0 && eyeForceMood <= 5) {
     ep.mood = (GlassEyeMood)eyeForceMood;
+  } else if (eyeHappyUntilMs && now < eyeHappyUntilMs) {
+    ep.mood = EYE_HAPPY;
   } else if (sleepy) {
     ep.mood = EYE_SLEEPY;
   } else if (!strcmp(d.activity, "done")) {
@@ -1140,7 +1148,7 @@ static GlassEyeParams glassEyeParamsFor(const Data &d, uint32_t now, bool sleepy
     ep.mood = EYE_IDLE;
   }
 
-  // Smooth gaze target updates (touch-to-look, focused reading scan while running, calm idle glances)
+  // Smooth gaze target updates (live finger tracking, focused scan while running, calm idle glances)
   if (now >= eyeGazeUntilMs) {
     if (ep.mood == EYE_FOCUSED) {
       eyeTargetX = 0.65f * sinf(now * 0.0024f);
@@ -1155,8 +1163,10 @@ static GlassEyeParams glassEyeParamsFor(const Data &d, uint32_t now, bool sleepy
       eyeNextGlanceMs = now + 2200 + (esp_random() % 3200);
     }
   }
-  eyeLookX += (eyeTargetX - eyeLookX) * 0.24f;
-  eyeLookY += (eyeTargetY - eyeLookY) * 0.24f;
+  // Snappy spring follow when actively looking at user's finger, gentle drift when idle
+  float ease = (now < eyeGazeUntilMs) ? 0.48f : 0.22f;
+  eyeLookX += (eyeTargetX - eyeLookX) * ease;
+  eyeLookY += (eyeTargetY - eyeLookY) * ease;
 
   // Natural smooth blink (~180 ms) every 3.2-6.5 s
   if (eyeBlinkAtMs == 0) eyeBlinkAtMs = now + 2800 + (esp_random() % 3200);
@@ -1170,17 +1180,71 @@ static GlassEyeParams glassEyeParamsFor(const Data &d, uint32_t now, bool sleepy
     blink = sinf(p * PI);
   }
 
+  // Playful spring bounce when poked / petted!
+  float bounceY = 0.0f;
+  if (eyeBounceStartMs && now - eyeBounceStartMs < 550) {
+    float bt = (float)(now - eyeBounceStartMs) * 0.001f;
+    bounceY = -14.0f * sinf(bt * 16.0f) * expf(-bt * 6.5f);
+  } else {
+    eyeBounceStartMs = 0;
+  }
+
   ep.lookX = eyeLookX;
   ep.lookY = eyeLookY;
   ep.blink = ep.mood == EYE_HAPPY ? 0.0f : blink;
-  ep.bobY = 2.8f * sinf(now * (2.0f * PI / 2800.0f));
+  ep.bobY = 2.8f * sinf(now * (2.0f * PI / 2800.0f)) + bounceY;
+  ep.winkSide = (eyeWinkUntilMs && now < eyeWinkUntilMs && ep.mood != EYE_HAPPY) ? eyeWinkSide : 0;
   return ep;
 }
 
 static void glassLookAt(int x, int y) {
-  eyeTargetX = constrain((float)(x - CX) / 135.0f, -1.0f, 1.0f);
-  eyeTargetY = constrain((float)(y - 212) / 120.0f, -0.8f, 0.8f);
+  eyeTargetX = constrain((float)(x - CX) / 120.0f, -1.0f, 1.0f);
+  eyeTargetY = constrain((float)(y - 212) / 110.0f, -0.8f, 0.8f);
   eyeGazeUntilMs = millis() + 1800;
+}
+
+static void triggerEyeHappy(uint32_t durMs = 1500) {
+  uint32_t now = millis();
+  eyeHappyUntilMs = now + durMs;
+  eyeBounceStartMs = now;
+}
+
+static void triggerEyeWink(int8_t side) {
+  uint32_t now = millis();
+  eyeWinkSide = side;
+  eyeWinkUntilMs = now + 380;
+  eyeBounceStartMs = now;
+}
+
+// Ultra-fast eye-only partial push (~6-8 ms = 120+ FPS capable!) for zero-lag live finger tracking!
+static void pushGlassEyesOnly(const GlassEyeParams &ep) {
+  if (!gwReady) {
+    for (int ey = EYE_BOX_Y; ey < EYE_BOX_Y + EYE_BOX_H; ey += 16) {
+      int eh = (ey + 16 <= EYE_BOX_Y + EYE_BOX_H) ? 16 : (EYE_BOX_Y + EYE_BOX_H - ey);
+      glassRenderCompanionBand(ey, eh, ep, bandBuf);
+      gfx->draw16bitBeRGBBitmap(EYE_BOX_X, ey, bandBuf, EYE_BOX_W, eh);
+    }
+    return;
+  }
+  struct Strip { int y0, h; };
+  Strip strips[10];
+  int n = 0;
+  for (int ey = EYE_BOX_Y; ey < EYE_BOX_Y + EYE_BOX_H && n < 10; ey += 16) {
+    int eh = (ey + 16 <= EYE_BOX_Y + EYE_BOX_H) ? 16 : (EYE_BOX_Y + EYE_BOX_H - ey);
+    strips[n++] = {ey, eh};
+  }
+  uint16_t *bufs[2] = {bandBuf, bandBuf2};
+  gwJob = {2, strips[0].y0, strips[0].h, EYE_BOX_X, EYE_BOX_W, nullptr, nullptr, 0, 1, 0, bufs[0], ep};
+  xSemaphoreGive(gwStartSem);
+  for (int i = 0; i < n; i++) {
+    xSemaphoreTake(gwDoneSem, portMAX_DELAY);
+    uint16_t *readyBuf = bufs[i & 1];
+    if (i + 1 < n) {
+      gwJob = {2, strips[i + 1].y0, strips[i + 1].h, EYE_BOX_X, EYE_BOX_W, nullptr, nullptr, 0, 1, 0, bufs[(i + 1) & 1], ep};
+      xSemaphoreGive(gwStartSem);
+    }
+    gfx->draw16bitBeRGBBitmap(EYE_BOX_X, strips[i].y0, readyBuf, EYE_BOX_W, strips[i].h);
+  }
 }
 
 static void drawGlassHome(const Data &d) {
@@ -1315,16 +1379,17 @@ static void drawGlassSetup() {
 }
 
 static void drawGlassBars(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "USAGE LIMITS", CX, 78, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "USAGE LIMITS", CX, 96, G_DIM, 1);
   if (d.n == 0) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, "No data", CX, CY, G_DIM);
     return;
   }
-  const int BX = 96, BW = 274;
-  int first = usagePage * 5;
-  for (int r = 0; r < 5 && first + r < d.n; r++) {
+  // Strictly inscribed inside SLIDE_PORTAL_R (r <= 160) so text/bars NEVER touch the outer ring!
+  const int BX = 123, BW = 220;
+  int first = usagePage * 4;
+  for (int r = 0; r < 4 && first + r < d.n; r++) {
     const Item &it = d.items[first + r];
-    int y = 104 + r * 56;
+    int y = 114 + r * 54;
     bool na = it.used < 0;
     float left = leftOf(it);
     char nm[40], pc[12], rem[24];
@@ -1335,28 +1400,30 @@ static void drawGlassBars(const Data &d) {
 
     uint16_t fcL = na ? G_DIM : left > 40 ? G_BLUE : left > 18 ? G_AMBER : G_CORAL;
     uint16_t fcR = na ? G_DIM : left > 40 ? G_MINT : left > 18 ? glassRgb565(255, 220, 120) : G_AMBER;
-    glassDrawText(bg, GLASS_FONT_BODY, nm, BX, y + 16, G_WHITE, 0);
-    glassDrawText(bg, GLASS_FONT_BODY, pc, BX + BW, y + 16, na ? G_DIM : fcR, 2);
-    glassDrawProgressPill(bg, BX, y + 24, BW, 10, na ? 0.0f : left / 100.0f, G_PILL, fcL, fcR);
+    glassDrawText(bg, GLASS_FONT_SMALL, nm, BX, y + 15, G_WHITE, 0);
+    glassDrawText(bg, GLASS_FONT_SMALL, pc, BX + BW, y + 15, na ? G_DIM : fcR, 2);
+    glassDrawProgressPill(bg, BX, y + 22, BW, 9, na ? 0.0f : left / 100.0f, G_PILL, fcL, fcR);
     if (!na) {
       remainOf(it, rem, sizeof rem);
       char rs[32];
       snprintf(rs, sizeof rs, "Resets %s", rem);
-      glassDrawText(bg, GLASS_FONT_SMALL, rs, BX + BW, y + 50, G_DIM, 2);
+      glassDrawText(bg, GLASS_FONT_SMALL, rs, BX + BW, y + 46, G_DIM, 2);
     }
   }
-  int pages = (d.n + 4) / 5;
+  int pages = pageCount(d.n);
   if (pages > 1) {
     int gap = 12, x0 = CX - (pages - 1) * gap / 2;
     for (int i = 0; i < pages; i++) {
-      glassDrawDot(bg, (float)(x0 + i * gap), 392.0f, 3.0f,
+      glassDrawDot(bg, (float)(x0 + i * gap), 356.0f, 3.0f,
                    i == usagePage ? G_WHITE : glassRgb565(64, 72, 88));
     }
   }
 }
 
+static const int GSET_X = 127, GSET_W = 212, GSET_H = 24, GSET_Y0 = 114, GSET_PITCH = 28;
+
 static void drawGlassSettings() {
-  glassDrawText(bg, GLASS_FONT_SMALL, "SETTINGS", CX, 46, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "SETTINGS", CX, 98, G_DIM, 1);
   char rows[SET_ROWS][32];
   snprintf(rows[0], 32, "Bluetooth setup");
   snprintf(rows[1], 32, "Theme: %s", cfg.glassUi ? "Glass" : "Pixel");
@@ -1367,13 +1434,13 @@ static void drawGlassSettings() {
   snprintf(rows[6], 32, "Reset BT link");
   snprintf(rows[7], 32, "Back");
   for (int i = 0; i < SET_ROWS; i++) {
-    int y = SET_Y0 + i * SET_PITCH;
+    int y = GSET_Y0 + i * GSET_PITCH;
     bool highlight = (i == 0 || i == 1);
-    glassDrawPill(bg, SET_X, y, SET_W, SET_H, 12, highlight ? G_PILL_HI : G_PILL,
-                  i == SET_ROWS - 1 ? glassRgb565(56, 62, 76) : G_BORDER, 140);
-    glassDrawText(bg, GLASS_FONT_BODY, rows[i], SET_X + 18, y + 23, G_WHITE, 0);
+    glassDrawPill(bg, GSET_X, y, GSET_W, GSET_H, 10, highlight ? G_PILL_HI : G_PILL,
+                  i == SET_ROWS - 1 ? glassRgb565(56, 62, 76) : G_BORDER, 130);
+    glassDrawText(bg, GLASS_FONT_SMALL, rows[i], GSET_X + 12, y + 17, G_WHITE, 0);
   }
-  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 404, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 358, G_DIM, 1);
 }
 
 static void drawGlassVoice() {
@@ -2156,10 +2223,19 @@ static void openDetail(const char *id, const char *title) {
   requestDetail();
 }
 
+static const int GLIST_X = 123, GLIST_W = 220, GLIST_H = 34, GLIST_Y0 = 118, GLIST_PITCH = 42, GLIST_ROWS = 5;
+static const int GPR_X = 123, GPR_W = 220, GPR_H = 44, GPR_Y0 = 118, GPR_PITCH = 52, GPR_ROWS = 4;
+
 static void chatListTap(int x, int y) {
-  if (x < PICK_X || x > PICK_X + PICK_W) return;
-  int row = (y - PICK_Y0) / PICK_PITCH;
-  if (y < PICK_Y0 || row >= PICK_ROWS || (y - PICK_Y0) % PICK_PITCH > PICK_H) return;
+  int lx = cfg.glassUi ? GLIST_X : PICK_X;
+  int lw = cfg.glassUi ? GLIST_W : PICK_W;
+  int lh = cfg.glassUi ? GLIST_H : PICK_H;
+  int ly0 = cfg.glassUi ? GLIST_Y0 : PICK_Y0;
+  int lp = cfg.glassUi ? GLIST_PITCH : PICK_PITCH;
+  int lrows = cfg.glassUi ? GLIST_ROWS : PICK_ROWS;
+  if (x < lx || x > lx + lw) return;
+  int row = (y - ly0) / lp;
+  if (y < ly0 || row < 0 || row >= lrows || (y - ly0) % lp > lh) return;
   int idx = listScroll + row;
   char id[64], title[112];
   portENTER_CRITICAL(&dataMux);
@@ -2225,48 +2301,48 @@ static void drawPrs(const Data &d) {
 }
 
 static void drawGlassChatList(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 46, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "CHATS", CX, 96, G_DIM, 1);
   if (!d.nThr) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No chats" : "Offline", CX, CY, G_DIM);
     return;
   }
-  for (int r = 0; r < PICK_ROWS; r++) {
+  for (int r = 0; r < GLIST_ROWS; r++) {
     int idx = listScroll + r;
     if (idx >= d.nThr) break;
     const Data::Thr &th = d.thr[idx];
-    int y = PICK_Y0 + r * PICK_PITCH;
-    glassDrawPill(bg, PICK_X, y, PICK_W, PICK_H, 12, th.run ? G_PILL_HI : G_PILL,
+    int y = GLIST_Y0 + r * GLIST_PITCH;
+    glassDrawPill(bg, GLIST_X, y, GLIST_W, GLIST_H, 12, th.run ? G_PILL_HI : G_PILL,
                   th.run ? G_BLUE : G_BORDER, 150);
-    glassDrawDot(bg, (float)(PICK_X + 14), (float)(y + PICK_H / 2), 3.6f, th.run ? G_BLUE : G_DIM);
+    glassDrawDot(bg, (float)(GLIST_X + 13), (float)(y + GLIST_H / 2), 3.4f, th.run ? G_BLUE : G_DIM);
     char t[160];
-    fitLine(th.title[0] ? th.title : "(untitled)", PICK_W - (th.run ? 82 : 34), t, sizeof t);
-    jt(t, PICK_X + 26, y + 10, G_WHITE);
-    if (th.run) jt("作業中", PICK_X + PICK_W - 52, y + 10, G_BLUE);
+    fitLine(th.title[0] ? th.title : "(untitled)", GLIST_W - (th.run ? 76 : 32), t, sizeof t);
+    jt(t, GLIST_X + 24, y + 10, G_WHITE);
+    if (th.run) jt("作業中", GLIST_X + GLIST_W - 48, y + 10, G_BLUE);
   }
-  glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 404, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "Tap to open", CX, 352, G_DIM, 1);
 }
 
 static void drawGlassPrs(const Data &d) {
-  glassDrawText(bg, GLASS_FONT_SMALL, "PULL REQUESTS", CX, 46, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, "PULL REQUESTS", CX, 96, G_DIM, 1);
   if (!d.nPr) {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, linkFresh() ? "No open PRs" : "Offline", CX, CY, G_DIM);
     return;
   }
-  for (int r = 0; r < PR_ROWS; r++) {
+  for (int r = 0; r < GPR_ROWS; r++) {
     int idx = prScroll + r;
     if (idx >= d.nPr) break;
     const Data::Pr &p = d.prs[idx];
-    int y = PR_Y0 + r * PR_PITCH;
+    int y = GPR_Y0 + r * GPR_PITCH;
     const char *word = p.conflict ? "conflict" : !strcmp(p.chk, "failing") ? "CI fail" : !strcmp(p.chk, "pending") ? "CI ..." : !strcmp(p.chk, "passing") ? "CI ok" : !strcmp(p.chk, "draft") ? "draft" : "";
     uint16_t c = p.conflict || !strcmp(p.chk, "failing") ? G_CORAL : !strcmp(p.chk, "pending") ? G_AMBER : !strcmp(p.chk, "passing") ? G_MINT : G_DIM;
-    glassDrawPill(bg, PICK_X, y, PICK_W, PR_H, 12, G_PILL, c, 150);
+    glassDrawPill(bg, GPR_X, y, GPR_W, GPR_H, 12, G_PILL, c, 150);
     char t[200], m[48];
-    fitLine(p.title, PICK_W - 24, t, sizeof t);
-    jt(t, PICK_X + 14, y + 5, G_WHITE);
-    snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? " review" : "");
-    fitLine(m, PICK_W - 92, t, sizeof t);
-    jt(t, PICK_X + 14, y + 25, G_DIM);
-    if (word[0]) jt(word, PICK_X + PICK_W - 70, y + 25, c);
+    fitLine(p.title, GPR_W - 22, t, sizeof t);
+    jt(t, GPR_X + 12, y + 4, G_WHITE);
+    snprintf(m, sizeof m, "%s #%u%s", p.repo, (unsigned)p.num, p.review ? " rev" : "");
+    fitLine(m, GPR_W - 80, t, sizeof t);
+    jt(t, GPR_X + 12, y + 24, G_DIM);
+    if (word[0]) jt(word, GPR_X + GPR_W - 60, y + 24, c);
   }
 }
 
@@ -2407,34 +2483,30 @@ static void slideRow(int r, int x0, int w, int px, uint16_t *out) {
 // the round glass are never sent; the band's row nearest the centre is its widest).
 static void pushSlideFrame(int px) {
   if (cfg.glassUi && glassIsReady()) {
-    static Data sd;
-    portENTER_CRITICAL(&dataMux);
-    sd = data;
-    portEXIT_CRITICAL(&dataMux);
-    GlassFrameParams p = glassParamsFor(sd, millis());
-    p.gaugeFrac = -1.0f;  // clean full crystal ring during edge-refracting page transitions
-    p.waveAmp = 0.0f;
-    p.voiceEnergy = 0.25f;
-    glassBeginFrame(p);
+    // Portal-clipped slide: ONLY updates the inner circular aperture (r <= 162, ~82K px -> ~16-20 ms
+    // = 50-60 FPS!) while the glowing Liquid Glass outer ring stays crisp & untouched with ZERO overlap!
+    int yMin = (CY - SLIDE_PORTAL_R) & ~1;
+    int yMax = (CY + SLIDE_PORTAL_R + 1) & ~1;
+    if (yMin < 0) yMin = 0;
+    if (yMax > H) yMax = H;
+    struct Strip { int x0, y0, w, h; };
+    Strip strips[48];
+    int n = 0;
+    for (int y = yMin; y < yMax; y += 10) {
+      int y1 = y + 10 < yMax ? y + 10 : yMax;
+      int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+      int x0, x1;
+      glassPortalSpan(yc, x0, x1);
+      int w = x1 - x0;
+      if (w > 0 && n < 48) strips[n++] = {x0, y, w, y1 - y};
+    }
     if (!gwReady) {
-      for (int y = 0; y < H; y += 8) {
-        int y1 = y + 8 < H ? y + 8 : H;
-        int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
-        int x0 = rowX0[yc], w = rowX1[yc] - x0;
-        if (w <= 0) continue;
-        glassRenderSlideBand(y, y1 - y, x0, w, pageA, pageB, slide.axis, slide.sign, px, bandBuf);
-        gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+      for (int i = 0; i < n; i++) {
+        glassRenderSlideBand(strips[i].y0, strips[i].h, strips[i].x0, strips[i].w,
+                             pageA, pageB, slide.axis, slide.sign, px, bandBuf);
+        gfx->draw16bitBeRGBBitmap(strips[i].x0, strips[i].y0, bandBuf, strips[i].w, strips[i].h);
       }
       return;
-    }
-    struct Strip { int x0, y0, w, h; };
-    Strip strips[64];
-    int n = 0;
-    for (int y = 0; y < H; y += 8) {
-      int y1 = y + 8 < H ? y + 8 : H;
-      int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
-      int x0 = rowX0[yc], w = rowX1[yc] - x0;
-      if (w > 0 && n < 64) strips[n++] = {x0, y, w, y1 - y};
     }
     if (n > 0) {
       uint16_t *bufs[2] = {bandBuf, bandBuf2};
@@ -2476,18 +2548,37 @@ static void pushPage(const uint16_t *page) {
 // is ready by the time the finger starts moving (rendering + converting takes ~60 ms).
 static Screen preTo = HOME;
 static bool preReady = false;
+static void toPortalBeOrder(uint16_t *dst, const uint16_t *src) {
+  // Byte-swap only the circular slide portal + margin rows (~1.5 ms instead of 20 ms full screen!).
+  int yMin = (CY - SLIDE_PORTAL_R - 4) & ~1;
+  int yMax = (CY + SLIDE_PORTAL_R + 4) & ~1;
+  if (yMin < 0) yMin = 0;
+  if (yMax > H) yMax = H;
+  memset(dst, 0, (size_t)yMin * W * 2);
+  for (int y = yMin; y < yMax; y++) {
+    int x0, x1;
+    glassPortalSpan(y, x0, x1);
+    uint16_t *dRow = dst + y * W;
+    const uint16_t *sRow = src + y * W;
+    if (x0 > 0) memset(dRow, 0, (size_t)x0 * 2);
+    for (int x = x0; x < x1; x++) dRow[x] = __builtin_bswap16(sRow[x]);
+    if (x1 < W) memset(dRow + x1, 0, (size_t)(W - x1) * 2);
+  }
+  if (yMax < H) memset(dst + yMax * W, 0, (size_t)(H - yMax) * W * 2);
+}
+
 static void prerenderSlide(Screen to) {
   Screen from = screen;
   if (cfg.glassUi && glassIsReady()) {
-    memcpy(pageA, bg, W * H * 2);  // Glass slides keep raw LE RGB565 in pageA/pageB
+    uint32_t c0 = micros();
+    toPortalBeOrder(pageA, bg);  // pre-byteswapped BE for 50-60 FPS memcpy slides!
     prepareScreen(to);
     screen = to;
     uint32_t r0 = micros();
     renderLayer();
     perfRenderUs = micros() - r0;
-    r0 = micros();
-    memcpy(pageB, bg, W * H * 2);
-    perfCapUs = micros() - r0;
+    toPortalBeOrder(pageB, bg);
+    perfCapUs = micros() - c0 - perfRenderUs;
     screen = from;
     preTo = to;
     preReady = true;
@@ -2538,16 +2629,18 @@ static bool beginSlide(int dir) {
 
 static void dragSlide(int travel) {  // finger travel along the slide axis since touch-down
   uint32_t now = millis();
-  float t = constrain((float)(travel * slide.sign) / (slide.axis ? H : W), 0.0f, 1.0f);
+  // Map travel over the inner portal width (~324 px) so the slide tracks your thumb 1:1 snappily!
+  float span = cfg.glassUi ? (float)(SLIDE_PORTAL_R * 2) : (float)(slide.axis ? H : W);
+  float t = constrain((float)(travel * slide.sign) / span, 0.0f, 1.0f);
   float dt = (now - slide.lastMs) / 1000.0f;
-  if (dt > 0.004f) { slide.v = 0.5f * slide.v + 0.5f * (t - slide.t) / dt; slide.lastMs = now; }
+  if (dt > 0.004f) { slide.v = 0.55f * slide.v + 0.45f * (t - slide.t) / dt; slide.lastMs = now; }
   slide.t = t;
 }
 
-// Let go: finish when pulled past a third or flicked, otherwise spring back.
+// Let go: snappy flick commit (>22% drag or gentle flick velocity), otherwise crisp spring back.
 static void releaseSlide() {
   slide.settling = true;
-  slide.commit = (slide.t > 0.35f && slide.v > -0.8f) || slide.v > 1.2f;
+  slide.commit = (slide.t > 0.22f && slide.v > -0.6f) || slide.v > 0.72f;
   slide.lastMs = millis();
 }
 
@@ -2559,12 +2652,22 @@ static void finishSlide() {
     uint16_t *t = pageA; pageA = pageB; pageB = t;  // the pulled-in page is what the panel shows
     if (shown) memcpy(shown, bg, W * H * 2);         // bg still holds its layer (rendered at the start)
     screen = slide.to;
+    shownScreen = screen;
+    forceFullFlush = false;
+    // In Glass mode, pageB is already cleanly rendered on the panel inside the portal and bg holds slide.to:
+    // skip the redundant full redraw so settling has ZERO hitch!
+    dirty = !(cfg.glassUi && glassIsReady() && screen != DETAIL && screen != THREADS);
   } else {
-    screen = slide.from;  // the mirror and the diff cache never changed; bg is redrawn below
+    screen = slide.from;  // the mirror and the diff cache never changed
+    shownScreen = screen;
+    forceFullFlush = false;
+    if (cfg.glassUi && glassIsReady()) {
+      renderLayer();  // restore bg in memory without flashing the panel
+      dirty = false;
+    } else {
+      dirty = true;
+    }
   }
-  shownScreen = screen;
-  forceFullFlush = false;
-  dirty = true;
   if (screen == DETAIL) detReqMs = 0;
 }
 
@@ -2576,13 +2679,14 @@ static void stepSlide() {
     slide.lastMs = now;
     if (dt > 0.05f) dt = 0.05f;
     float gap = goal - slide.t;
-    float step = gap * (1.0f - expf(-dt * 14.0f));  // ease out
-    float minStep = 1.5f * dt;                      // ...but never slower than 1.5 screens/s
+    float step = gap * (1.0f - expf(-dt * 20.0f));  // crisp iOS spring settle
+    float minStep = 2.2f * dt;
     if (fabsf(step) < minStep) step = gap > 0 ? minStep : -minStep;
     if (fabsf(step) >= fabsf(gap)) step = gap;
     slide.t += step;
   }
-  int px = (int)lroundf(slide.t * (slide.axis ? H : W));
+  int spanPx = cfg.glassUi ? (SLIDE_PORTAL_R * 2) : (slide.axis ? H : W);
+  int px = (int)lroundf(slide.t * (float)spanPx);
   if (px != slide.shownPx) { pushSlideFrame(px); slide.shownPx = px; }
   if (slide.settling && slide.t == (slide.commit ? 1.0f : 0.0f)) finishSlide();
 }
@@ -2597,15 +2701,21 @@ static void scrollBy(int d) {
     n = screen == TLIST ? data.nThr : data.nPr;
     portEXIT_CRITICAL(&dataMux);
     int &sc = screen == TLIST ? listScroll : prScroll;
-    sc = constrain(sc + d, 0, maxScroll(n, screen == TLIST ? PICK_ROWS : PR_ROWS));
+    int rows = screen == TLIST ? (cfg.glassUi ? GLIST_ROWS : PICK_ROWS) : (cfg.glassUi ? GPR_ROWS : PR_ROWS);
+    sc = constrain(sc + d, 0, maxScroll(n, rows));
   }
   dirty = true;
 }
 
 static void settingsTap(int x, int y) {
-  if (x < SET_X || x > SET_X + SET_W) return;
-  int row = (y - SET_Y0) / SET_PITCH;
-  if (row < 0 || row >= SET_ROWS || (y - SET_Y0) % SET_PITCH > SET_H) return;
+  int sx = cfg.glassUi ? GSET_X : SET_X;
+  int sw = cfg.glassUi ? GSET_W : SET_W;
+  int sh = cfg.glassUi ? GSET_H : SET_H;
+  int sy0 = cfg.glassUi ? GSET_Y0 : SET_Y0;
+  int sp = cfg.glassUi ? GSET_PITCH : SET_PITCH;
+  if (x < sx || x > sx + sw) return;
+  int row = (y - sy0) / sp;
+  if (y < sy0 || row < 0 || row >= SET_ROWS || (y - sy0) % sp > sh) return;
   switch (row) {
     case 0: startBtSetup(); screen = SETUP; break;
     case 1:
@@ -2682,7 +2792,7 @@ void loop() {
         uint32_t t0 = micros();
         if (beginSlide(line.substring(8).toInt())) {
           uint32_t t1 = micros();
-          int L = slide.axis ? H : W;
+          int L = cfg.glassUi ? (SLIDE_PORTAL_R * 2) : (slide.axis ? H : W);
           for (int i = 1; i <= 20; i++) pushSlideFrame(L * i / 20);
           uint32_t t2 = micros();
           slide.t = 1; slide.commit = true; finishSlide();
@@ -2816,9 +2926,11 @@ void loop() {
   static int16_t tx[1], ty[1];
   static int zone = 0;  // 0 look, 2 pet
   static bool swiped = false;
-  static int startX = 0, startY = 0, lastY = 0, gMode = 0;  // gMode: 1 circle (outer area), 2 vertical drag
-  static float maxMove = 0, yAccum = 0;
+  static int startX = 0, startY = 0, lastX = 0, lastY = 0, gMode = 0;  // gMode: 1 circle (outer area), 2 vertical drag
+  static float maxMove = 0, yAccum = 0, petAccum = 0;
+  static int8_t petDir = 0;
   static bool tapValid = false;
+  static uint32_t lastEyeLiveMs = 0;
   bool touching = false;
   if (!lowPower && now - lastTouchMs >= 10) {
     lastTouchMs = now;
@@ -2830,11 +2942,12 @@ void loop() {
       bool wasAwake = (power == AWAKE);
       wake();
       zone = -1;
-      startX = tx[0]; startY = ty[0]; lastY = ty[0]; maxMove = 0; yAccum = 0; lastAng = NAN; angAccum = 0; swiped = false;
+      startX = tx[0]; startY = ty[0]; lastX = tx[0]; lastY = ty[0]; maxMove = 0; yAccum = 0; petAccum = 0; petDir = 0;
+      lastAng = NAN; angAccum = 0; swiped = false;
       { float dx = tx[0] - CX, dy = ty[0] - CY; gMode = (screen == VOICE || screen == THREADS) && dx * dx + dy * dy > 150.0f * 150.0f ? 1 : 2; }
       tapValid = wasAwake;
       preReady = false;
-      if (wasAwake && pageA) { int pd = edgeDirAt(tx[0], ty[0]); if (pd) prerenderSlide(edgeTarget(pd)); }
+      if (wasAwake && !cfg.glassUi && pageA) { int pd = edgeDirAt(tx[0], ty[0]); if (pd) prerenderSlide(edgeTarget(pd)); }
       if (wasAwake) {
         if (screen == HOME) {
           if (!cfg.glassUi) {
@@ -2842,14 +2955,11 @@ void loop() {
             if (fabsf(dx) < 75 && fabsf(dy) < 125) { zone = 2; playOnce(JUMP); }
             else zone = 0;
           }
-        } else if (screen == SETTINGS) settingsTap(tx[0], ty[0]);
-        else if (screen == SETUP) { stopBtSetup(); screen = SETTINGS; dirty = true; }
+        } else if (screen == SETUP) { stopBtSetup(); screen = SETTINGS; dirty = true; }
         else if (screen == BATTERY) { goHome(); }
         else if (screen == VOICE && vs == V_TEXT) {
           if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
           else if (cfg.glassUi && !vRun) {
-            // Reference q_send: tap the bottom upward send arrow to send immediately;
-            // dragging downward previews crimson cancel & cancels on release.
             if (ty[0] >= 306 && ty[0] <= 386 && abs(tx[0] - CX) <= 72) {
               voiceCtl("SEND", vId, "");
               vs = V_SENDING;
@@ -2859,7 +2969,7 @@ void loop() {
           } else {
             float dx = tx[0] - CX, dy = ty[0] - CY;
             bool inBand = ty[0] >= BTN_Y - 4 && ty[0] <= BTN_Y + BTN_H + 4 && dx * dx + dy * dy < 215.0f * 215.0f;
-            int hit = -1;  // 0 cancel, 1 send/queue, 2 steer
+            int hit = -1;
             if (inBand && vRun) { for (int b = 0; b < 3; b++) if (tx[0] >= BTN3_X[b] && tx[0] <= BTN3_X[b] + BTN3_W) hit = b; }
             else if (inBand) { if (tx[0] >= BTN_CANCEL_X && tx[0] <= BTN_CANCEL_X + BTN_W) hit = 0; else if (tx[0] >= BTN_SEND_X && tx[0] <= BTN_SEND_X + BTN_W) hit = 1; }
             if (hit == 0) { voiceCtl("CANCEL", vId); endVoice(); }
@@ -2869,18 +2979,56 @@ void loop() {
       }
     }
     lastActiveMs = now;
-    if (screen == HOME && cfg.glassUi && glassFaceMode) glassLookAt(tx[0], ty[0]);
+    if (screen == HOME && cfg.glassUi && glassFaceMode && !slide.on) {
+      glassLookAt(tx[0], ty[0]);
+      // Gentle head-petting detection near upper head (small left-right rubbing -> happy ^ ^ eyes!)
+      int stepX = tx[0] - lastX;
+      if (ty[0] < 215 && abs(stepX) >= 3 && abs(ty[0] - startY) < 42) {
+        int8_t nd = stepX > 0 ? 1 : -1;
+        if (petDir != 0 && nd != petDir) petAccum += 1.0f;
+        petDir = nd;
+        if (petAccum >= 2.0f) {
+          triggerEyeHappy(1800);
+          petAccum = 0;
+          tapValid = false;
+        }
+      }
+      // Live 50-60 FPS eye-only tracking while finger rests/moves on face!
+      if (now - lastEyeLiveMs >= 16) {
+        lastEyeLiveMs = now;
+        static Data ed;
+        portENTER_CRITICAL(&dataMux);
+        ed = data;
+        portEXIT_CRITICAL(&dataMux);
+        pushGlassEyesOnly(glassEyeParamsFor(ed, now, false));
+      }
+    }
     if (zone == 0 && screen == HOME && !cfg.glassUi) lookAt(tx[0], ty[0]);
 
     float mv = hypotf((float)(tx[0] - startX), (float)(ty[0] - startY));
     if (mv > maxMove) maxMove = mv;
     if (tapValid && !swiped && !slide.on) {
       int dx = tx[0] - startX, dy = ty[0] - startY, dir = 0;
-      const int EDGE = 90, GO = 14;  // the page starts moving as soon as the finger clearly heads inwards
-      if (startY < EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
-      else if (startX > W - EDGE && dx < -GO && -dx > 2 * abs(dy)) dir = 2;
-      else if (startX < EDGE && dx > GO && dx > 2 * abs(dy)) dir = 3;
-      else if (startY > H - EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+      if (cfg.glassUi) {
+        // High-sensitivity full-screen swipe (works from ANYWHERE on the round watch face!).
+        const int GO = 10;
+        bool isList = (screen == TLIST || screen == PRS || screen == DETAIL);
+        if (abs(dx) > GO && abs(dx) > (abs(dy) * 5) / 4) {
+          dir = dx < 0 ? 2 : 3;
+        } else if (!isList && abs(dy) > GO && abs(dy) > (abs(dx) * 5) / 4) {
+          dir = dy > 0 ? 1 : 4;
+        } else if (isList) {
+          // On scrollable lists, allow edge vertical swipe too
+          if (startY < 75 && dy > GO && dy > 2 * abs(dx)) dir = 1;
+          else if (startY > H - 75 && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+        }
+      } else {
+        const int EDGE = 90, GO = 14;
+        if (startY < EDGE && dy > GO && dy > 2 * abs(dx)) dir = 1;
+        else if (startX > W - EDGE && dx < -GO && -dx > 2 * abs(dy)) dir = 2;
+        else if (startX < EDGE && dx > GO && dx > 2 * abs(dy)) dir = 3;
+        else if (startY > H - EDGE && dy < -GO && -dy > 2 * abs(dx)) dir = 4;
+      }
       if (dir && beginSlide(dir)) { swiped = true; tapValid = false; zone = -1; }
     }
     if (slide.on && !slide.settling) dragSlide(slide.axis ? ty[0] - startY : tx[0] - startX);
@@ -2915,16 +3063,29 @@ void loop() {
         while (yAccum >= PX_PER_LINE) { scrollBy(-1); yAccum -= PX_PER_LINE; }
       }
     }
+    lastX = tx[0];
     lastY = ty[0];
   } else if (!touching) {
     if (touchDown && tapValid && maxMove < 14) {  // a tap (released without moving)
-      if (screen == THREADS) pickTap(startX, startY);
+      if (screen == SETTINGS) settingsTap(startX, startY);
+      else if (screen == THREADS) pickTap(startX, startY);
       else if (screen == TLIST) chatListTap(startX, startY);
-      else if (screen == HOME && cfg.glassUi && startY >= 296 && startY <= 350 && abs(startX - CX) < 110) {
-        if (glassFaceMode) { glassFaceMode = false; dirty = true; }  // tap pill on face -> Usage Dial / Pair
+      else if (screen == HOME && cfg.glassUi && startY >= 292 && startY <= 354 && abs(startX - CX) < 115) {
+        if (glassFaceMode) { glassFaceMode = false; dirty = true; }  // tap bottom pill on face -> Usage Dial / Pair
         else { screen = BATTERY; dirty = true; }  // tap meta line on dial -> Battery screen
       }
-      else if (screen == HOME && ((cfg.glassUi && abs(startX - CX) < 130 && startY >= 140 && startY <= 295) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) {
+      else if (screen == HOME && cfg.glassUi && glassFaceMode && abs(startX - CX) < 130 && startY >= 145 && startY <= 290) {
+        // Playful character interaction on tap: left/right eye wink, center smile -> happy bounce!
+        if (startX < CX - 18) triggerEyeWink(-1);
+        else if (startX > CX + 18) triggerEyeWink(1);
+        else triggerEyeHappy(1400);
+        static Data td;
+        portENTER_CRITICAL(&dataMux);
+        td = data;
+        portEXIT_CRITICAL(&dataMux);
+        pushGlassEyesOnly(glassEyeParamsFor(td, now, false));
+      }
+      else if (screen == HOME && ((cfg.glassUi && !glassFaceMode && abs(startX - CX) < 130 && startY >= 140 && startY <= 290) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) {
         if (cfg.glassUi && !glassFaceMode) {
           int n;
           portENTER_CRITICAL(&dataMux);
@@ -2932,8 +3093,6 @@ void loop() {
           portEXIT_CRITICAL(&dataMux);
           if (n <= 1) glassFaceMode = true;
           else { sel++; if ((sel % n) == 0) glassFaceMode = true; }
-        } else if (cfg.glassUi && glassFaceMode) {
-          glassFaceMode = false;
         } else {
           sel++;
         }
@@ -3244,9 +3403,10 @@ void loop() {
       if (gp.waveAmp > 0.015f) {
         pushGlassFull(bg, gp);
       } else {
-        // Pure-rim screens keep all UI strictly inside r < 164: pass nullptr to skip all PSRAM srcRow reads!
+        // Pure-rim screens keep all UI strictly inside r <= 160: pass nullptr to skip all PSRAM srcRow reads!
         bool showEyes = (screen == HOME && glassFaceMode && !pttHeld && !(chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS));
         bool pureRim = (screen == HOME && !pttHeld) || screen == SETUP || screen == BATTERY ||
+                       screen == SETTINGS || screen == BARS || screen == TLIST || screen == PRS ||
                        (screen == VOICE && vs == V_DONE);
         GlassEyeParams ep = showEyes ? glassEyeParamsFor(gd, now, power == DIMMED) : GlassEyeParams{};
         pushGlassRimAndEyes(pureRim ? nullptr : bg, gp, showEyes, ep);

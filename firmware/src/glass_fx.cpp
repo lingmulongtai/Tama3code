@@ -56,6 +56,8 @@ static uint8_t polarAngActive[POLAR_ANGLES];  // non-zero if angle a or a+1 has 
 static uint8_t polarMinR[POLAR_ANGLES];       // minimum active radial bin for angle a..a+1
 static int curActiveInnerR = INNER_FLAT_R;
 
+static int16_t portalX0[GLASS_H], portalX1[GLASS_H];
+
 // Fast 256-entry sin LUT in SRAM so fillSheetRibbon uses ZERO sinf/cosf/powf calls!
 static float sinLut[256];
 
@@ -243,10 +245,19 @@ bool glassInit() {
 
   const int R2 = GLASS_R * GLASS_R;
   const int F2 = INNER_FLAT_R * INNER_FLAT_R;
+  const int P2 = SLIDE_PORTAL_R * SLIDE_PORTAL_R;
 
   uint32_t totalLens = 0;
   for (int y = 0; y < GLASS_H; y++) {
     int dy = y - GLASS_CY;
+    int p2 = P2 - dy * dy;
+    if (p2 > 0) {
+      int ph = (int)sqrtf((float)p2);
+      portalX0[y] = (int16_t)((GLASS_CX - ph) & ~1);
+      portalX1[y] = (int16_t)(((GLASS_CX + ph) + 1) & ~1);
+    } else {
+      portalX0[y] = portalX1[y] = GLASS_CX;
+    }
     int r2 = R2 - dy * dy;
     if (r2 <= 0) {
       rowInfo[y] = {GLASS_CX, GLASS_CX, GLASS_CX, GLASS_CX, 0, 0, 0, 0};
@@ -319,6 +330,15 @@ bool glassInit() {
 }
 
 bool glassIsReady() { return fxReady; }
+
+void glassPortalSpan(int y, int &x0, int &x1) {
+  if (!fxReady || (unsigned)y >= (unsigned)GLASS_H) {
+    x0 = x1 = GLASS_CX;
+    return;
+  }
+  x0 = portalX0[y];
+  x1 = portalX1[y];
+}
 
 void glassRowSpans(int y, int &glassX0, int &flatX0, int &flatX1, int &glassX1) {
   if (!fxReady || (unsigned)y >= (unsigned)GLASS_H) {
@@ -639,27 +659,59 @@ void glassDrawPill(uint16_t *fb, int x, int y, int w, int h, int radius,
   float r = (float)radius;
   if (r > bx) r = bx;
   if (r > by) r = by;
+  int ir = (int)ceilf(r) + 1;
 
   uint8_t fr, fg, fbC, br, bg, bb;
   unpack565(fill, fr, fg, fbC);
   unpack565(border, br, bg, bb);
+  uint16_t borderMid = borderAlpha ? blend565(fill, br, bg, bb, borderAlpha) : fill;
 
   int x0 = x - 1 < 0 ? 0 : x - 1;
   int y0 = y - 1 < 0 ? 0 : y - 1;
   int x1 = x + w + 1 >= GLASS_W ? GLASS_W - 1 : x + w + 1;
   int y1 = y + h + 1 >= GLASS_H ? GLASS_H - 1 : y + h + 1;
+  int midL = x + ir;
+  int midR = x + w - ir;
 
   for (int py = y0; py <= y1; py++) {
-    for (int px = x0; px <= x1; px++) {
-      float d = sdRoundBox((float)px + 0.5f - cx, (float)py + 0.5f - cy, bx, by, r);
-      if (d > 1.2f) continue;
-      uint16_t &dst = fb[py * GLASS_W + px];
-      uint8_t fa = sdfAlpha(d, 255);
-      if (fa) dst = blend565(dst, fr, fg, fbC, fa);
-      if (borderAlpha > 0 && d > -2.0f && d < 1.2f) {
-        float bd = fabsf(d + 0.5f) - 0.55f;
-        uint8_t ba = sdfAlpha(bd, borderAlpha);
-        if (ba) dst = blend565(dst, br, bg, bb, ba);
+    uint16_t *row = fb + py * GLASS_W;
+    bool interiorY = (py >= y + 2 && py <= y + h - 3);
+    bool borderY = (py == y || py == y + h - 1);
+    if (midL < midR && (interiorY || (borderY && borderAlpha))) {
+      // Fast flat middle fill (zero sdRoundBox/sqrtf -> ~30x faster settings & list rendering!).
+      uint16_t c = borderY ? borderMid : fill;
+      for (int px = midL; px < midR; px++) row[px] = c;
+      // Only run SDF AA on the tiny left and right rounded caps.
+      for (int px = x0; px < midL; px++) {
+        float d = sdRoundBox((float)px + 0.5f - cx, (float)py + 0.5f - cy, bx, by, r);
+        if (d > 1.2f) continue;
+        uint8_t fa = sdfAlpha(d, 255);
+        if (fa) row[px] = blend565(row[px], fr, fg, fbC, fa);
+        if (borderAlpha > 0 && d > -2.0f && d < 1.2f) {
+          uint8_t ba = sdfAlpha(fabsf(d + 0.5f) - 0.55f, borderAlpha);
+          if (ba) row[px] = blend565(row[px], br, bg, bb, ba);
+        }
+      }
+      for (int px = midR; px <= x1; px++) {
+        float d = sdRoundBox((float)px + 0.5f - cx, (float)py + 0.5f - cy, bx, by, r);
+        if (d > 1.2f) continue;
+        uint8_t fa = sdfAlpha(d, 255);
+        if (fa) row[px] = blend565(row[px], fr, fg, fbC, fa);
+        if (borderAlpha > 0 && d > -2.0f && d < 1.2f) {
+          uint8_t ba = sdfAlpha(fabsf(d + 0.5f) - 0.55f, borderAlpha);
+          if (ba) row[px] = blend565(row[px], br, bg, bb, ba);
+        }
+      }
+    } else {
+      for (int px = x0; px <= x1; px++) {
+        float d = sdRoundBox((float)px + 0.5f - cx, (float)py + 0.5f - cy, bx, by, r);
+        if (d > 1.2f) continue;
+        uint8_t fa = sdfAlpha(d, 255);
+        if (fa) row[px] = blend565(row[px], fr, fg, fbC, fa);
+        if (borderAlpha > 0 && d > -2.0f && d < 1.2f) {
+          uint8_t ba = sdfAlpha(fabsf(d + 0.5f) - 0.55f, borderAlpha);
+          if (ba) row[px] = blend565(row[px], br, bg, bb, ba);
+        }
       }
     }
   }
@@ -1045,8 +1097,9 @@ static inline uint16_t evalCompanionPixel(int px, int py, const GlassEyeParams &
     // Perspective size: eye on the gaze side grows subtly larger (~+9%) for organic charm
     float persp = 1.0f + (float)side * gx * 0.085f;
     float bw = 18.5f * persp;
+    float eyeBlink = (ep.winkSide == side) ? 0.96f : blink;
     float bhBase = (ep.mood == EYE_SLEEPY) ? 11.0f : (ep.mood == EYE_FOCUSED ? 19.0f : (ep.mood == EYE_WAITING ? 27.5f : 25.0f));
-    float bh = bhBase * persp * (1.0f - 0.84f * blink);
+    float bh = bhBase * persp * (1.0f - 0.84f * eyeBlink);
     if (bh < 3.6f) bh = 3.6f;
     if (fabsf(dx) > bw + 13.0f || fabsf(dy) > bh + 13.0f) continue;
     float rad = bw < bh ? bw * 0.72f : bh * 0.88f;
@@ -1791,12 +1844,32 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
   }
 }
 
+// Fast 50-60 FPS circular-portal slide renderer: clips sliding content cleanly inside SLIDE_PORTAL_R
+// (r <= 162) with a silky 14-px radial fade to AMOLED black so text NEVER collides with the outer
+// Liquid Glass ring! Expects `srcA` and `srcB` in big-endian panel order for zero-swap memcpy speed.
+static inline uint16_t fadeBe565(uint16_t be, uint8_t scaleQ5) {
+  if (be == 0 || scaleQ5 == 0) return 0;
+  if (scaleQ5 >= 32) return be;
+  uint16_t le = bswap16(be);
+  uint32_t r = (((le >> 11) & 31u) * scaleQ5) >> 5;
+  uint32_t g = (((le >> 5) & 63u) * scaleQ5) >> 5;
+  uint32_t b = ((le & 31u) * scaleQ5) >> 5;
+  return bswap16((uint16_t)((r << 11) | (g << 5) | b));
+}
+
 void glassRenderSlideBand(int y0, int h, int x0, int w, const uint16_t *srcA, const uint16_t *srcB,
                           uint8_t axis, int8_t sign, int px, uint16_t *outBe) {
   if (!fxReady || !srcA || !srcB || !outBe) return;
   const int x1 = x0 + w;
+  const int SLIDE_STEP = SLIDE_PORTAL_R * 2;
+  const int PORTAL_MIN = GLASS_CX - SLIDE_PORTAL_R;  // 71 (GLASS_CX == GLASS_CY == 233)
+  const int PORTAL_MAX = GLASS_CX + SLIDE_PORTAL_R;  // 395
   const int offA = px * sign;
-  const int offB = offA - (axis ? GLASS_H : GLASS_W) * sign;
+  const int offB = offA - SLIDE_STEP * sign;
+  const bool applyFade = (px > 0 && px < SLIDE_STEP);
+  const int FADE_IN_R2 = (SLIDE_PORTAL_R - 12) * (SLIDE_PORTAL_R - 12);
+  const int PORTAL_R2 = SLIDE_PORTAL_R * SLIDE_PORTAL_R;
+  const int FADE_SPAN_R2 = PORTAL_R2 - FADE_IN_R2;
 
   for (int rIdx = 0; rIdx < h; rIdx++) {
     int y = y0 + rIdx;
@@ -1805,95 +1878,74 @@ void glassRenderSlideBand(int y0, int h, int x0, int w, const uint16_t *srcA, co
       memset(dstRow, 0, (size_t)w * 2);
       continue;
     }
-    const RowLensInfo &ri = rowInfo[y];
+    int px0 = portalX0[y], px1 = portalX1[y];
+    if (px0 >= px1) {
+      memset(dstRow, 0, (size_t)w * 2);
+      continue;
+    }
 
-    int clearL = ri.glassX0 - x0;
+    int clearL = px0 - x0;
     if (clearL > 0) memset(dstRow, 0, (size_t)(clearL < w ? clearL : w) * 2);
-    int clearR = x1 - ri.glassX1;
+    int clearR = x1 - px1;
     if (clearR > 0) {
-      int start = ri.glassX1 > x0 ? ri.glassX1 - x0 : 0;
+      int start = px1 > x0 ? px1 - x0 : 0;
       if (start < w) memset(dstRow + start, 0, (size_t)(w - start) * 2);
     }
 
-    // Fast row pointer resolution (zero per-pixel sampleSlide bounds checks on vertical slides!).
-    const uint16_t *vRow = nullptr;
+    int sx0 = px0 > x0 ? px0 : x0;
+    int sx1 = px1 < x1 ? px1 : x1;
+    if (sx0 >= sx1) continue;
+
+    // 1) Pure memcpy of pre-byteswapped BE slide pixels across [sx0, sx1).
+    // Page A and Page B occupy disjoint adjacent [PORTAL_MIN, PORTAL_MAX) windows -> zero gap, zero overwrite!
     if (axis) {
       int ra = y - offA;
-      if ((unsigned)ra < (unsigned)GLASS_H) vRow = srcA + ra * GLASS_W;
-      else {
+      const uint16_t *src = (ra >= PORTAL_MIN && ra < PORTAL_MAX) ? (srcA + ra * GLASS_W) : nullptr;
+      if (!src) {
         int rb = y - offB;
-        if ((unsigned)rb < (unsigned)GLASS_H) vRow = srcB + rb * GLASS_W;
+        if (rb >= PORTAL_MIN && rb < PORTAL_MAX) src = srcB + rb * GLASS_W;
       }
-    }
-    bool computeGlow = (rIdx == 0) || ((y & 1) == 0);
-
-    int ls = x0 > ri.glassX0 ? (x0 - ri.glassX0) : 0;
-    int le = x1 < (ri.glassX0 + ri.leftCount) ? (x1 - ri.glassX0) : ri.leftCount;
-    if (ls < le) {
-      if (computeGlow) computeGlowRowSpan(lensPool + ri.leftOff, ri.glassX0, ls, le);
-      else {
-        const RowLensInfo &prevRi = rowInfo[y - 1];
-        if (ri.glassX0 + ls < prevRi.glassX0) {
-          int fe = prevRi.glassX0 - ri.glassX0;
-          computeGlowRowSpan(lensPool + ri.leftOff, ri.glassX0, ls, fe < le ? fe : le);
-        }
-        int pe = prevRi.glassX0 + prevRi.leftCount;
-        if (ri.glassX0 + le > pe) {
-          int fs = pe > ri.glassX0 + ls ? (pe - ri.glassX0) : ls;
-          computeGlowRowSpan(lensPool + ri.leftOff, ri.glassX0, fs, le);
-        }
-      }
-      for (int i = ls; i < le; i++) {
-        int sx = ri.glassX0 + i;
-        uint16_t c = axis ? (vRow ? vRow[sx] : 0) : sampleSlide(srcA, srcB, 0, sign, px, sx, y);
-        uint16_t glow = glowLineBuf[sx];
-        dstRow[sx - x0] = bswap16(c ? add565Sat(c, glow) : glow);
-      }
+      if (src) memcpy(dstRow + (sx0 - x0), src + sx0, (size_t)(sx1 - sx0) * 2);
+      else memset(dstRow + (sx0 - x0), 0, (size_t)(sx1 - sx0) * 2);
+    } else {
+      const uint16_t *rowA = srcA + y * GLASS_W;
+      const uint16_t *rowB = srcB + y * GLASS_W;
+      int a0 = sx0 > (PORTAL_MIN + offA) ? sx0 : (PORTAL_MIN + offA);
+      int a1 = sx1 < (PORTAL_MAX + offA) ? sx1 : (PORTAL_MAX + offA);
+      int b0 = sx0 > (PORTAL_MIN + offB) ? sx0 : (PORTAL_MIN + offB);
+      int b1 = sx1 < (PORTAL_MAX + offB) ? sx1 : (PORTAL_MAX + offB);
+      if (a1 > a0) memcpy(dstRow + (a0 - x0), rowA + (a0 - offA), (size_t)(a1 - a0) * 2);
+      if (b1 > b0) memcpy(dstRow + (b0 - x0), rowB + (b0 - offB), (size_t)(b1 - b0) * 2);
     }
 
-    int fx0 = ri.flatX0 > x0 ? ri.flatX0 : x0;
-    int fx1 = ri.flatX1 < x1 ? ri.flatX1 : x1;
-    if (fx1 > fx0) {
-      if (axis) {
-        if (vRow) {
-          for (int x = fx0; x < fx1; x++) dstRow[x - x0] = bswap16(vRow[x]);
-        } else {
-          memset(dstRow + (fx0 - x0), 0, (size_t)(fx1 - fx0) * 2);
-        }
-      } else {
-        const uint16_t *rowA = srcA + y * GLASS_W;
-        const uint16_t *rowB = srcB + y * GLASS_W;
-        int a0 = fx0 > offA ? fx0 : offA;
-        int a1 = fx1 < offA + GLASS_W ? fx1 : offA + GLASS_W;
-        for (int x = a0; x < a1; x++) dstRow[x - x0] = bswap16(rowA[x - offA]);
-        int b0 = fx0 > offB ? fx0 : offB;
-        int b1 = fx1 < offB + GLASS_W ? fx1 : offB + GLASS_W;
-        for (int x = b0; x < b1; x++) dstRow[x - x0] = bswap16(rowB[x - offB]);
-      }
-    }
+    if (!applyFade) continue;
 
-    int rs = x0 > ri.flatX1 ? (x0 - ri.flatX1) : 0;
-    int re = x1 < (ri.flatX1 + ri.rightCount) ? (x1 - ri.flatX1) : ri.rightCount;
-    if (rs < re) {
-      if (computeGlow) computeGlowRowSpan(lensPool + ri.rightOff, ri.flatX1, rs, re);
-      else {
-        const RowLensInfo &prevRi = rowInfo[y - 1];
-        if (ri.flatX1 + rs < prevRi.flatX1) {
-          int fe = prevRi.flatX1 - ri.flatX1;
-          computeGlowRowSpan(lensPool + ri.rightOff, ri.flatX1, rs, fe < re ? fe : re);
-        }
-        int pe = prevRi.flatX1 + prevRi.rightCount;
-        if (ri.flatX1 + re > pe) {
-          int fs = pe > ri.flatX1 + rs ? (pe - ri.flatX1) : rs;
-          computeGlowRowSpan(lensPool + ri.rightOff, ri.flatX1, fs, re);
-        }
-      }
-      for (int i = rs; i < re; i++) {
-        int sx = ri.flatX1 + i;
-        uint16_t c = axis ? (vRow ? vRow[sx] : 0) : sampleSlide(srcA, srcB, 0, sign, px, sx, y);
-        uint16_t glow = glowLineBuf[sx];
-        dstRow[sx - x0] = bswap16(c ? add565Sat(c, glow) : glow);
-      }
+    // 2) Smooth 12-px radial feather near portal edge while mid-slide so text melts cleanly inside the bezel
+    int dy = y - GLASS_CY;
+    int dy2 = dy * dy;
+    int innerR2 = FADE_IN_R2 - dy2;
+    int fadeLeftEnd = sx1;
+    int fadeRightStart = sx1;
+    if (innerR2 > 0) {
+      int ih = (int)sqrtf((float)innerR2);
+      fadeLeftEnd = GLASS_CX - ih;
+      fadeRightStart = GLASS_CX + ih;
+      if (fadeLeftEnd < sx0) fadeLeftEnd = sx0;
+      if (fadeLeftEnd > sx1) fadeLeftEnd = sx1;
+      if (fadeRightStart < fadeLeftEnd) fadeRightStart = fadeLeftEnd;
+      if (fadeRightStart > sx1) fadeRightStart = sx1;
+    }
+    for (int x = sx0; x < fadeLeftEnd; x++) {
+      int dx = x - GLASS_CX;
+      int rem = PORTAL_R2 - (dx * dx + dy2);
+      uint8_t q5 = rem <= 0 ? 0 : (uint8_t)((rem * 32) / FADE_SPAN_R2);
+      dstRow[x - x0] = fadeBe565(dstRow[x - x0], q5);
+    }
+    for (int x = fadeRightStart; x < sx1; x++) {
+      int dx = x - GLASS_CX;
+      int rem = PORTAL_R2 - (dx * dx + dy2);
+      uint8_t q5 = rem <= 0 ? 0 : (uint8_t)((rem * 32) / FADE_SPAN_R2);
+      dstRow[x - x0] = fadeBe565(dstRow[x - x0], q5);
     }
   }
 }

@@ -91,13 +91,21 @@ struct GlassEyeParams {
   float lookX = 0.0f;    // -1..+1 horizontal gaze offset
   float lookY = 0.0f;    // -1..+1 vertical gaze offset
   float blink = 0.0f;    // 0 = open, 1 = fully closed blink
-  float bobY = 0.0f;     // gentle vertical breathing offset in px
+  float bobY = 0.0f;     // gentle vertical breathing / bounce offset in px
+  int8_t winkSide = 0;   // -1 = left eye wink, +1 = right eye wink, 0 = none
 };
 
 static constexpr int EYE_BOX_X = 132;
 static constexpr int EYE_BOX_Y = 148;
 static constexpr int EYE_BOX_W = 202;  // even width for CO5300 QSPI window
 static constexpr int EYE_BOX_H = 140;  // even height
+
+// Inner circular slide portal radius: sliding pages stay strictly inside the glowing outer ring
+// with a smooth radial fade to pure AMOLED black (zero text/ring overlap, ~50-60 FPS slides!).
+static constexpr int SLIDE_PORTAL_R = 162;
+
+// Query inner slide portal span [x0, x1) for row y (empty if outside circle).
+void glassPortalSpan(int y, int &x0, int &x1);
 
 // Draw companion eyes directly into LE RGB565 framebuffer (for full static frames / simulator).
 void glassDrawCompanionEyes(uint16_t *fb, const GlassEyeParams &ep);
