@@ -19,16 +19,16 @@ static constexpr float PI_F = 3.14159265358979323846f;
 static constexpr int INNER_FLAT_R = 148;
 static constexpr int OUTER_RIM_R = 232;
 static constexpr int POLAR_ANGLES = 128;
-static constexpr int POLAR_RADII = 48;
+static constexpr int POLAR_RADII = 64;
 static constexpr float POLAR_R_MIN = 148.0f;
 static constexpr float POLAR_R_MAX = 224.0f;  // outerMask hits 0 at r=224 -> zero wasted bins!
 static constexpr float POLAR_R_SPAN = POLAR_R_MAX - POLAR_R_MIN;
 
-// Compact 2-byte per-pixel polar bilinear address!
-// Bit layout of `packed` (16 bits -> ONLY 200 KB in PSRAM, 2x less memory traffic!):
-//   bits  0..1 : aFrac (0..3 -> 512 effective angular steps, zero stairstepping)
-//   bits  2..2 : rFrac (0..1 -> 96 effective radial steps = 0.80 px precision)
-//   bits  3..8 : rIdx  (0..46; 63 = outside r>=224 black bezel cutoff)
+// Compact 2-byte per-pixel polar bilinear address (ONLY 200 KB in PSRAM!).
+// Bit layout of `packed` (exact 16 bits):
+//   bits  0..1 : aFrac (0..3 -> 512 effective angular steps)
+//   bits  2..2 : rFrac (0..1 -> 128 effective radial steps = 0.60 px precision, zero stairstepping!)
+//   bits  3..8 : rIdx  (0..62; 63 = outside r>=224 black bezel cutoff)
 //   bits  9..15: ang0  (0..127)
 struct LensPix {
   uint16_t packed;
@@ -47,7 +47,7 @@ static LensPix *lensPool = nullptr;
 static RowLensInfo rowInfo[GLASS_H];
 static bool fxReady = false;
 
-// Internal-SRAM polar glow cache: 128 angles x 48 radii x 2 bytes = ONLY 12 KB (fits in L1 cache!!).
+// Internal-SRAM polar glow cache: 128 angles x 64 radii x 2 bytes = 16 KB (fits in L1 cache!).
 static uint16_t polarGlow[POLAR_ANGLES * POLAR_RADII];
 static uint8_t polarOuterMask[POLAR_RADII];
 static uint8_t polarInnerHaze[POLAR_RADII];
@@ -197,8 +197,8 @@ static LensPix makeLensPix(int x, int y) {
     int rQ1 = (int)lroundf(rf * 2.0f);
     rIdx = (uint16_t)(rQ1 >> 1);
     rFrac = (uint16_t)(rQ1 & 1);
-    if (rIdx >= (uint16_t)(POLAR_RADII - 2)) {
-      rIdx = (uint16_t)(POLAR_RADII - 2);
+    if (rIdx >= 62) {
+      rIdx = 62;
       rFrac = 0;
     }
   }
@@ -933,6 +933,177 @@ void glassDrawIconBattery(uint16_t *fb, int cx, int cy, float scale, int pct, bo
   }
 }
 
+// ---------------------------------------------------------------- Liquid Glass Glowing Companion Eyes
+static inline float sdSegmentSq(float px, float py, float ax, float ay, float bx, float by) {
+  float pax = px - ax, pay = py - ay;
+  float bax = bx - ax, bay = by - ay;
+  float denom = bax * bax + bay * bay;
+  float h = denom > 1e-5f ? clampf((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+  float dx = pax - bax * h, dy = pay - bay * h;
+  return dx * dx + dy * dy;
+}
+
+// Fast quadratic arc SDF using squared distance (1 sqrtf instead of 4!).
+static float sdSmileArc(float px, float py, float halfW, float curveY) {
+  float x0 = -halfW, y0 = 0.0f;
+  float x1 = -halfW * 0.52f, y1 = curveY * 0.74f;
+  float x2 = 0.0f, y2 = curveY;
+  float x3 = halfW * 0.52f, y3 = curveY * 0.74f;
+  float x4 = halfW, y4 = 0.0f;
+  float d2 = sdSegmentSq(px, py, x0, y0, x1, y1);
+  float t = sdSegmentSq(px, py, x1, y1, x2, y2);
+  if (t < d2) d2 = t;
+  t = sdSegmentSq(px, py, x2, y2, x3, y3);
+  if (t < d2) d2 = t;
+  t = sdSegmentSq(px, py, x3, y3, x4, y4);
+  if (t < d2) d2 = t;
+  return sqrtf(d2);
+}
+
+static inline uint16_t evalCompanionPixel(int px, int py, const GlassEyeParams &ep) {
+  float gx = clampf(ep.lookX, -1.0f, 1.0f);
+  float gy = clampf(ep.lookY, -1.0f, 1.0f);
+  float blink = clampf(ep.blink, 0.0f, 1.0f);
+  float cx = (float)GLASS_CX + gx * 18.0f;
+  float cy = 212.0f + gy * 11.0f + ep.bobY;
+
+  // Perspective scale: eye closer to gaze direction subtly enlarges (matches @ahm3dhub charm!).
+  float eyeSep = 41.0f;
+  float lx = (float)px + 0.5f;
+  float ly = (float)py + 0.5f;
+
+  // Tint palette per mood (pure luminous glass white + sapphire/emerald/amber/coral glass edge)
+  uint8_t rimR = 112, rimG = 166, rimB = 255;
+  uint8_t haloR = 54, haloG = 116, haloB = 255;
+  if (ep.mood == EYE_HAPPY) {
+    rimR = 108; rimG = 255; rimB = 218;
+    haloR = 24; haloG = 228; haloB = 168;
+  } else if (ep.mood == EYE_WAITING) {
+    rimR = 255; rimG = 198; rimB = 102;
+    haloR = 255; haloG = 148; haloB = 34;
+  } else if (ep.mood == EYE_ERROR) {
+    rimR = 255; rimG = 128; rimB = 118;
+    haloR = 255; haloG = 68; haloB = 54;
+  }
+
+  int outR = 0, outG = 0, outB = 0;
+
+  // Mouth arc (soft glowing smile below the eyes, slightly raised when happy)
+  float mouthX = cx - gx * 3.0f;
+  float mouthY = cy + (ep.mood == EYE_HAPPY ? 42.0f : 48.0f);
+  if (fabsf(lx - mouthX) < 26.0f && fabsf(ly - mouthY) < 17.0f) {
+    float curve = (ep.mood == EYE_ERROR) ? -5.0f : (ep.mood == EYE_HAPPY ? 9.5f : 5.8f);
+    float halfW = (ep.mood == EYE_HAPPY) ? 16.5f : 11.5f;
+    float dM = sdSmileArc(lx - mouthX, ly - mouthY, halfW, curve) - (ep.mood == EYE_HAPPY ? 3.0f : 2.3f);
+    if (dM < 9.0f) {
+      if (dM > 0.0f) {
+        int ga = (int)(110.0f / (1.0f + dM * dM * 0.24f));
+        outR += (haloR * ga) >> 8;
+        outG += (haloG * ga) >> 8;
+        outB += (haloB * ga) >> 8;
+      }
+      uint8_t ma = sdfAlpha(dM, 255);
+      if (ma) {
+        int mr = ep.mood == EYE_HAPPY ? 226 : 244;
+        int mg = ep.mood == EYE_HAPPY ? 255 : 248;
+        int mb = ep.mood == EYE_HAPPY ? 246 : 255;
+        outR = ((mr * ma + outR * (255 - ma)) >> 8);
+        outG = ((mg * ma + outG * (255 - ma)) >> 8);
+        outB = ((mb * ma + outB * (255 - ma)) >> 8);
+      }
+    }
+  }
+
+  // Two expressive glowing eyes
+  for (int side = -1; side <= 1; side += 2) {
+    float ex = cx + (float)side * eyeSep;
+    float ey = cy;
+    float dx = lx - ex;
+    float dy = ly - ey;
+    if (fabsf(dx) > 42.0f || fabsf(dy) > 46.0f) continue;
+
+    if (ep.mood == EYE_HAPPY) {
+      // Glowing emerald upward curved happy arcs (^ ^) matching Frame 3 of @ahm3dhub!
+      float dArc = sdSmileArc(dx, dy + 4.0f, 21.0f, -12.5f) - 3.5f;
+      if (dArc < 12.0f) {
+        if (dArc > 0.0f) {
+          int ga = (int)(155.0f / (1.0f + dArc * dArc * 0.16f));
+          outR += (haloR * ga) >> 8;
+          outG += (haloG * ga) >> 8;
+          outB += (haloB * ga) >> 8;
+        }
+        uint8_t ea = sdfAlpha(dArc, 255);
+        if (ea) {
+          outR = ((228 * ea + outR * (255 - ea)) >> 8);
+          outG = ((255 * ea + outG * (255 - ea)) >> 8);
+          outB = ((246 * ea + outB * (255 - ea)) >> 8);
+        }
+      }
+      continue;
+    }
+
+    // Perspective size: eye on the gaze side grows subtly larger (~+9%) for organic charm
+    float persp = 1.0f + (float)side * gx * 0.085f;
+    float bw = 18.5f * persp;
+    float bhBase = (ep.mood == EYE_SLEEPY) ? 11.0f : (ep.mood == EYE_FOCUSED ? 19.0f : (ep.mood == EYE_WAITING ? 27.5f : 25.0f));
+    float bh = bhBase * persp * (1.0f - 0.84f * blink);
+    if (bh < 3.6f) bh = 3.6f;
+    if (fabsf(dx) > bw + 13.0f || fabsf(dy) > bh + 13.0f) continue;
+    float rad = bw < bh ? bw * 0.72f : bh * 0.88f;
+
+    float dEye = sdRoundBox(dx, dy, bw, bh, rad);
+    if (dEye > 13.0f) continue;
+
+    // Soft glass optical bloom halo around each eye
+    if (dEye > 0.0f) {
+      int ga = (int)(128.0f / (1.0f + dEye * dEye * 0.085f));
+      outR += (haloR * ga) >> 8;
+      outG += (haloG * ga) >> 8;
+      outB += (haloB * ga) >> 8;
+    }
+
+    uint8_t cov = sdfAlpha(dEye, 255);
+    if (cov) {
+      // 3D translucent Liquid Glass gradient inside the eye:
+      // Pure icy white specular top-left -> luminous sapphire/tint lower-right edge!
+      float u = clampf((dx / (bw + 1.0f)) * 0.5f + 0.5f, 0.0f, 1.0f);
+      float v = clampf((dy / (bh + 1.0f)) * 0.5f + 0.5f, 0.0f, 1.0f);
+      float shade = clampf(0.42f * u + 0.72f * v - 0.16f, 0.0f, 1.0f);
+      shade = shade * shade * (3.0f - 2.0f * shade);
+      int er = (int)(255.0f - (255.0f - (float)rimR) * shade);
+      int eg = (int)(255.0f - (255.0f - (float)rimG) * shade);
+      int eb = (int)(255.0f - (255.0f - (float)rimB) * shade);
+      outR = ((er * cov + outR * (255 - cov)) >> 8);
+      outG = ((eg * cov + outG * (255 - cov)) >> 8);
+      outB = ((eb * cov + outB * (255 - cov)) >> 8);
+    }
+  }
+
+  return glassRgb565(clamp8(outR), clamp8(outG), clamp8(outB));
+}
+
+void glassDrawCompanionEyes(uint16_t *fb, const GlassEyeParams &ep) {
+  if (!fb) return;
+  for (int y = EYE_BOX_Y; y < EYE_BOX_Y + EYE_BOX_H; y++) {
+    uint16_t *row = fb + y * GLASS_W;
+    for (int x = EYE_BOX_X; x < EYE_BOX_X + EYE_BOX_W; x++) {
+      uint16_t c = evalCompanionPixel(x, y, ep);
+      if (c) row[x] = add565Sat(row[x], c);
+    }
+  }
+}
+
+void glassRenderCompanionBand(int y0, int h, const GlassEyeParams &ep, uint16_t *outBe) {
+  if (!outBe) return;
+  for (int r = 0; r < h; r++) {
+    int y = y0 + r;
+    uint16_t *dst = outBe + r * EYE_BOX_W;
+    for (int i = 0; i < EYE_BOX_W; i++) {
+      dst[i] = bswap16(evalCompanionPixel(EYE_BOX_X + i, y, ep));
+    }
+  }
+}
+
 static inline float fastSinRad(float rad) {
   int idx = (int)(rad * (256.0f / (2.0f * PI_F))) & 255;
   return sinLut[idx];
@@ -1299,7 +1470,7 @@ void glassBeginFrame(const GlassFrameParams &params) {
         rowMinR[a] = POLAR_RADII;
         continue;
       }
-      int rStart = wideHalo ? 0 : 9;
+      int rStart = wideHalo ? 0 : 12;
       if (rStart > 0) memset(row, 0, (size_t)rStart * sizeof(uint16_t));
       uint8_t firstNonZero = POLAR_RADII;
       for (int ri = rStart; ri < POLAR_RADII - 1; ri++) {
@@ -1480,7 +1651,6 @@ static inline uint16_t samplePolarGlow565(uint16_t packed) {
 
   int aFrac = (int)(packed & 3u);
   int rFrac = (int)((packed >> 2) & 1u);
-
   const uint16_t *row0 = polarRowPtr(ang0);
   uint16_t g0 = rFrac ? blend565Half(row0[rIdx], row0[rIdx + 1]) : row0[rIdx];
   if (aFrac == 0) return g0;

@@ -850,7 +850,54 @@ static void drawVoice() {
 }
 
 static uint32_t perfStaticUs = 0, perfFlushUs = 0, perfPetUs = 0, perfGlassUs = 0;
-static uint16_t *shown = nullptr, *bandBuf = nullptr;
+static uint16_t *shown = nullptr, *bandBuf = nullptr, *bandBuf2 = nullptr;
+static bool glassFaceMode = true;  // Glass Home: true = glowing companion eyes, false = numeric usage dial
+static float eyeLookX = 0.0f, eyeLookY = 0.0f, eyeTargetX = 0.0f, eyeTargetY = 0.0f;
+static uint32_t eyeGazeUntilMs = 0, eyeNextGlanceMs = 0, eyeBlinkAtMs = 0, eyeBlinkEndMs = 0;
+static int eyeForceMood = -1;  // dev override via "@@FACE <mood>" (-1 = auto)
+
+// Dual-core ping-pong renderer: Core 0 renders strip N+1 while Core 1 pushes strip N over 80MHz QSPI!
+struct GlassJob {
+  uint8_t kind = 0;  // 0 = glassRenderBand, 1 = glassRenderSlideBand, 2 = glassRenderCompanionBand
+  int y0 = 0, h = 0, x0 = 0, w = 0;
+  const uint16_t *srcA = nullptr, *srcB = nullptr;
+  uint8_t axis = 0;
+  int8_t sign = 1;
+  int px = 0;
+  uint16_t *out = nullptr;
+  GlassEyeParams eye;
+};
+static GlassJob gwJob;
+static SemaphoreHandle_t gwStartSem = nullptr;
+static SemaphoreHandle_t gwDoneSem = nullptr;
+static bool gwReady = false;
+
+static void glassWorkerTask(void *) {
+  for (;;) {
+    xSemaphoreTake(gwStartSem, portMAX_DELAY);
+    const GlassJob &j = gwJob;
+    if (j.kind == 0) {
+      glassRenderBand(j.y0, j.h, j.x0, j.w, j.srcA, j.out);
+    } else if (j.kind == 1) {
+      glassRenderSlideBand(j.y0, j.h, j.x0, j.w, j.srcA, j.srcB, j.axis, j.sign, j.px, j.out);
+    } else {
+      glassRenderCompanionBand(j.y0, j.h, j.eye, j.out);
+    }
+    xSemaphoreGive(gwDoneSem);
+  }
+}
+
+static void initGlassWorker() {
+  if (gwReady || !bandBuf || !bandBuf2) return;
+  gwStartSem = xSemaphoreCreateBinary();
+  gwDoneSem = xSemaphoreCreateBinary();
+  if (gwStartSem && gwDoneSem) {
+    if (xTaskCreatePinnedToCore(glassWorkerTask, "glass0", 4096, nullptr, 2, nullptr, 0) == pdPASS) {
+      gwReady = true;
+    }
+  }
+}
+
 static void drawGlassChatList(const Data &d);
 static void drawGlassPrs(const Data &d);
 
@@ -1075,6 +1122,67 @@ static void drawGlassBattery() {
   }
 }
 
+static GlassEyeParams glassEyeParamsFor(const Data &d, uint32_t now, bool sleepy = false) {
+  GlassEyeParams ep;
+  if (eyeForceMood >= 0 && eyeForceMood <= 5) {
+    ep.mood = (GlassEyeMood)eyeForceMood;
+  } else if (sleepy) {
+    ep.mood = EYE_SLEEPY;
+  } else if (!strcmp(d.activity, "done")) {
+    ep.mood = EYE_HAPPY;
+  } else if (!strcmp(d.activity, "waiting")) {
+    ep.mood = EYE_WAITING;
+  } else if (!strcmp(d.activity, "running")) {
+    ep.mood = EYE_FOCUSED;
+  } else if (!strcmp(d.activity, "failed")) {
+    ep.mood = EYE_ERROR;
+  } else {
+    ep.mood = EYE_IDLE;
+  }
+
+  // Smooth gaze target updates (touch-to-look, focused reading scan while running, calm idle glances)
+  if (now >= eyeGazeUntilMs) {
+    if (ep.mood == EYE_FOCUSED) {
+      eyeTargetX = 0.65f * sinf(now * 0.0024f);
+      eyeTargetY = 0.08f * cosf(now * 0.0018f);
+    } else if (ep.mood == EYE_WAITING) {
+      eyeTargetX = 0.0f;
+      eyeTargetY = -0.35f;
+    } else if (now >= eyeNextGlanceMs) {
+      int r = (int)(esp_random() % 5);
+      eyeTargetX = r == 0 ? -0.68f : r == 1 ? 0.68f : 0.0f;
+      eyeTargetY = r == 2 ? -0.25f : 0.0f;
+      eyeNextGlanceMs = now + 2200 + (esp_random() % 3200);
+    }
+  }
+  eyeLookX += (eyeTargetX - eyeLookX) * 0.24f;
+  eyeLookY += (eyeTargetY - eyeLookY) * 0.24f;
+
+  // Natural smooth blink (~180 ms) every 3.2-6.5 s
+  if (eyeBlinkAtMs == 0) eyeBlinkAtMs = now + 2800 + (esp_random() % 3200);
+  float blink = 0.0f;
+  if (now >= eyeBlinkAtMs) {
+    eyeBlinkEndMs = now + 180;
+    eyeBlinkAtMs = now + 3200 + (esp_random() % 3500);
+  }
+  if (now < eyeBlinkEndMs) {
+    float p = (float)(eyeBlinkEndMs - now) / 180.0f;
+    blink = sinf(p * PI);
+  }
+
+  ep.lookX = eyeLookX;
+  ep.lookY = eyeLookY;
+  ep.blink = ep.mood == EYE_HAPPY ? 0.0f : blink;
+  ep.bobY = 2.8f * sinf(now * (2.0f * PI / 2800.0f));
+  return ep;
+}
+
+static void glassLookAt(int x, int y) {
+  eyeTargetX = constrain((float)(x - CX) / 135.0f, -1.0f, 1.0f);
+  eyeTargetY = constrain((float)(y - 212) / 120.0f, -0.8f, 0.8f);
+  eyeGazeUntilMs = millis() + 1800;
+}
+
 static void drawGlassHome(const Data &d) {
   uint32_t now = millis();
   if (pttHeld) {
@@ -1089,6 +1197,50 @@ static void drawGlassHome(const Data &d) {
     drawGlassBattery();
     return;
   }
+
+  // @ahm3dhub-inspired Liquid Glass Glowing Companion Face mode (tap center/pill to flip to numeric dial!)
+  if (glassFaceMode) {
+    char topLbl[32] = "GLASSCODE";
+    char pillTxt[28] = "";
+    bool ok = linkFresh();
+    bool btOnly = !ok && bleIsConnected();
+    uint16_t dotC = ok ? G_MINT : btOnly ? G_BLUE : G_AMBER;
+
+    if (d.n > 0) {
+      sel %= d.n;
+      const Item &a = d.items[sel];
+      if (!strcmp(d.activity, "done")) snprintf(topLbl, sizeof topLbl, "DONE");
+      else if (!strcmp(d.activity, "waiting")) snprintf(topLbl, sizeof topLbl, "WAITING");
+      else if (!strcmp(d.activity, "running")) snprintf(topLbl, sizeof topLbl, "WORKING");
+      else if (!strcmp(d.activity, "failed")) snprintf(topLbl, sizeof topLbl, "FAILED");
+      else snprintf(topLbl, sizeof topLbl, "%s", a.name);
+      if (a.used < 0) snprintf(pillTxt, sizeof pillTxt, "--");
+      else snprintf(pillTxt, sizeof pillTxt, "%d%%", (int)(dispLeft + 0.5f));
+    } else {
+      if (bleIsConnected()) {
+        snprintf(topLbl, sizeof topLbl, d.ok ? "READY" : "SYNCING");
+        if (batPresent) snprintf(pillTxt, sizeof pillTxt, "BLE · %d%%", batPct);
+        else snprintf(pillTxt, sizeof pillTxt, "BLE");
+      } else {
+        snprintf(topLbl, sizeof topLbl, "%s", bleDeviceName());
+        if (batPresent) snprintf(pillTxt, sizeof pillTxt, "BAT %d%%", batPct);
+        else snprintf(pillTxt, sizeof pillTxt, "PAIR");
+      }
+    }
+
+    uint16_t topCol = !strcmp(d.activity, "waiting") ? G_AMBER : !strcmp(d.activity, "done") ? G_MINT : glassRgb565(98, 112, 138);
+    glassDrawText(bg, GLASS_FONT_SMALL, holdFrac >= 0 ? "HOLD FOR SETTINGS" : topLbl, CX, 118, holdFrac >= 0 ? G_WHITE : topCol, 1);
+    glassDrawCompanionEyes(bg, glassEyeParamsFor(d, now));
+
+    int pw = glassMeasureText(GLASS_FONT_SMALL, pillTxt) + 40;
+    if (pw < 92) pw = 92;
+    glassDrawPill(bg, CX - pw / 2, 304, pw, 30, 15, glassRgb565(18, 22, 32), glassRgb565(56, 68, 92), 140);
+    int tw = glassMeasureText(GLASS_FONT_SMALL, pillTxt);
+    glassDrawDot(bg, (float)(CX - tw / 2 - 8), 319.0f, 3.0f, dotC);
+    glassDrawTextCentered(bg, GLASS_FONT_SMALL, pillTxt, CX + 5, 319, G_WHITE);
+    return;
+  }
+
   if (d.n == 0) {
     if (bleIsConnected()) {
       glassDrawIconMic(bg, CX, 178, 1.25f, G_WHITE);
@@ -1282,29 +1434,60 @@ static void drawGlassVoice() {
 static void pushGlassFull(const uint16_t *srcLe, const GlassFrameParams &p) {
   uint32_t t0 = micros();
   glassBeginFrame(p);
+  if (!gwReady) {
+    for (int y = 0; y < H; y += 8) {
+      int y1 = y + 8 < H ? y + 8 : H;
+      int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+      int x0 = rowX0[yc], w = rowX1[yc] - x0;
+      if (w <= 0) continue;
+      glassRenderBand(y, y1 - y, x0, w, srcLe, bandBuf);
+      gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+    }
+    perfGlassUs = micros() - t0;
+    return;
+  }
+  struct Strip { int x0, y0, w, h; };
+  Strip strips[64];
+  int n = 0;
   for (int y = 0; y < H; y += 8) {
     int y1 = y + 8 < H ? y + 8 : H;
     int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
     int x0 = rowX0[yc], w = rowX1[yc] - x0;
-    if (w <= 0) continue;
-    glassRenderBand(y, y1 - y, x0, w, srcLe, bandBuf);
-    gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+    if (w > 0 && n < 64) strips[n++] = {x0, y, w, y1 - y};
+  }
+  if (n > 0) {
+    uint16_t *bufs[2] = {bandBuf, bandBuf2};
+    gwJob = {0, strips[0].y0, strips[0].h, strips[0].x0, strips[0].w, srcLe, nullptr, 0, 1, 0, bufs[0], {}};
+    xSemaphoreGive(gwStartSem);
+    for (int i = 0; i < n; i++) {
+      xSemaphoreTake(gwDoneSem, portMAX_DELAY);
+      uint16_t *readyBuf = bufs[i & 1];
+      if (i + 1 < n) {
+        gwJob = {0, strips[i + 1].y0, strips[i + 1].h, strips[i + 1].x0, strips[i + 1].w, srcLe, nullptr, 0, 1, 0, bufs[(i + 1) & 1], {}};
+        xSemaphoreGive(gwStartSem);
+      }
+      gfx->draw16bitBeRGBBitmap(strips[i].x0, strips[i].y0, readyBuf, strips[i].w, strips[i].h);
+    }
   }
   perfGlassUs = micros() - t0;
 }
 
-// Fast partial DMA update: redraws only the outer glass bezel (top/bottom caps + left/right rims)
-// using 16-row side strips inside the existing bandBuf so QSPI overhead is cut in half (~30-45 FPS).
-static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
+// Fast dual-core ping-pong partial DMA update: Core 0 renders strip N+1 while Core 1 pushes strip N
+// over 80MHz QSPI (~45-55 FPS on ESP32-S3!), optionally updating the central Companion Eyes too!
+static void pushGlassRimAndEyes(const uint16_t *srcLe, const GlassFrameParams &p,
+                                bool updateEyes, const GlassEyeParams &ep) {
   uint32_t t0 = micros();
   glassBeginFrame(p);
-  const int maxBandPixels = W * 8;  // bandBuf holds W * 8 uint16_t pixels
+  const int maxBandPixels = W * 8;
+  struct Strip { uint8_t kind; int x0, y0, w, h; };
+  Strip strips[96];
+  int n = 0;
+
   int y = 0;
-  while (y < H) {
-    // Check if the first row has a wide flat interior (allows taller 16-row left/right rim strips!)
+  while (y < H && n < 80) {
     int gx0_0, fx0_0, fx1_0, gx1_0;
     glassRowSpans(y, gx0_0, fx0_0, fx1_0, gx1_0);
-    int step = (fx0_0 < fx1_0 - 32 && (fx0_0 - gx0_0) <= 140 && (gx1_0 - fx1_0) <= 140) ? 16 : 8;
+    int step = (fx0_0 < fx1_0 - 32 && (fx0_0 - gx0_0) <= 132 && (gx1_0 - fx1_0) <= 132) ? 24 : 8;
     int y1 = y + step < H ? y + step : H;
     int h = y1 - y;
     int minGx0 = W, maxGx1 = 0, maxFx0 = 0, minFx1 = W;
@@ -1324,7 +1507,6 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
     if (minGx0 >= maxGx1) { y = y1; continue; }
     if (!hasFlat || maxFx0 >= minFx1 - 4 || ((maxFx0 - minGx0 + 4) * h > maxBandPixels) ||
         ((maxGx1 - minFx1 + 4) * h > maxBandPixels)) {
-      // Top/bottom cap: clamp to 8 rows so full width fits in bandBuf
       if (h > 8) { y1 = y + 8; h = 8; }
       minGx0 = W; maxGx1 = 0;
       for (int r = y; r < y1; r++) {
@@ -1337,28 +1519,51 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
       int x1 = (maxGx1 + 1) & ~1;
       if (x1 > W) x1 = W;
       int w = x1 - x0;
-      if (w > 0) {
-        glassRenderBand(y, h, x0, w, srcLe, bandBuf);
-        gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, h);
-      }
+      if (w > 0) strips[n++] = {0, x0, y, w, h};
     } else {
       int lx0 = minGx0 & ~1;
       int lx1 = (maxFx0 + 1) & ~1;
       int lw = lx1 - lx0;
-      if (lw > 0) {
-        glassRenderBand(y, h, lx0, lw, srcLe, bandBuf);
-        gfx->draw16bitBeRGBBitmap(lx0, y, bandBuf, lw, h);
-      }
+      if (lw > 0 && n < 80) strips[n++] = {0, lx0, y, lw, h};
       int rx0 = minFx1 & ~1;
       int rx1 = (maxGx1 + 1) & ~1;
       if (rx1 > W) rx1 = W;
       int rw = rx1 - rx0;
-      if (rw > 0) {
-        glassRenderBand(y, h, rx0, rw, srcLe, bandBuf);
-        gfx->draw16bitBeRGBBitmap(rx0, y, bandBuf, rw, h);
-      }
+      if (rw > 0 && n < 80) strips[n++] = {0, rx0, y, rw, h};
     }
     y = y1;
+  }
+
+  if (updateEyes) {
+    // Queue compact 16-row eye strips (202 x 16 = 3232 px < 3728 maxBandPixels -> 9 strips!)
+    for (int ey = EYE_BOX_Y; ey < EYE_BOX_Y + EYE_BOX_H && n < 96; ey += 16) {
+      int eh = (ey + 16 <= EYE_BOX_Y + EYE_BOX_H) ? 16 : (EYE_BOX_Y + EYE_BOX_H - ey);
+      strips[n++] = {2, EYE_BOX_X, ey, EYE_BOX_W, eh};
+    }
+  }
+
+  if (n > 0) {
+    if (!gwReady) {
+      for (int i = 0; i < n; i++) {
+        if (strips[i].kind == 2) glassRenderCompanionBand(strips[i].y0, strips[i].h, ep, bandBuf);
+        else glassRenderBand(strips[i].y0, strips[i].h, strips[i].x0, strips[i].w, srcLe, bandBuf);
+        gfx->draw16bitBeRGBBitmap(strips[i].x0, strips[i].y0, bandBuf, strips[i].w, strips[i].h);
+      }
+    } else {
+      uint16_t *bufs[2] = {bandBuf, bandBuf2};
+      gwJob = {strips[0].kind, strips[0].y0, strips[0].h, strips[0].x0, strips[0].w, srcLe, nullptr, 0, 1, 0, bufs[0], ep};
+      xSemaphoreGive(gwStartSem);
+      for (int i = 0; i < n; i++) {
+        xSemaphoreTake(gwDoneSem, portMAX_DELAY);
+        uint16_t *readyBuf = bufs[i & 1];
+        if (i + 1 < n) {
+          const Strip &nx = strips[i + 1];
+          gwJob = {nx.kind, nx.y0, nx.h, nx.x0, nx.w, srcLe, nullptr, 0, 1, 0, bufs[(i + 1) & 1], ep};
+          xSemaphoreGive(gwStartSem);
+        }
+        gfx->draw16bitBeRGBBitmap(strips[i].x0, strips[i].y0, readyBuf, strips[i].w, strips[i].h);
+      }
+    }
   }
   perfGlassUs = micros() - t0;
 }
@@ -2113,7 +2318,9 @@ void setup() {
   if (!petStrip) petStrip = (uint16_t *)ps_malloc(PET_RW * PET_STRIP * 2);
   petBg = (uint16_t *)ps_malloc(PET_RW * PET_RH * 2);
   shown = (uint16_t *)ps_malloc(W * H * 2);
-  bandBuf = (uint16_t *)malloc(W * 8 * 2);  // internal RAM: pushed with DMA
+  bandBuf = (uint16_t *)malloc(W * 8 * 2);   // internal RAM: pushed with DMA
+  bandBuf2 = (uint16_t *)malloc(W * 8 * 2);  // second ping-pong buffer for Core 0 parallel rendering
+  initGlassWorker();
   pageA = (uint16_t *)ps_malloc(W * H * 2);  // page slides (pageA mirrors the panel)
   pageB = (uint16_t *)ps_malloc(W * H * 2);
   if (!pageA || !pageB) { free(pageA); free(pageB); pageA = pageB = nullptr; }
@@ -2209,13 +2416,39 @@ static void pushSlideFrame(int px) {
     p.waveAmp = 0.0f;
     p.voiceEnergy = 0.25f;
     glassBeginFrame(p);
+    if (!gwReady) {
+      for (int y = 0; y < H; y += 8) {
+        int y1 = y + 8 < H ? y + 8 : H;
+        int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
+        int x0 = rowX0[yc], w = rowX1[yc] - x0;
+        if (w <= 0) continue;
+        glassRenderSlideBand(y, y1 - y, x0, w, pageA, pageB, slide.axis, slide.sign, px, bandBuf);
+        gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+      }
+      return;
+    }
+    struct Strip { int x0, y0, w, h; };
+    Strip strips[64];
+    int n = 0;
     for (int y = 0; y < H; y += 8) {
       int y1 = y + 8 < H ? y + 8 : H;
       int yc = CY < y ? y : CY >= y1 ? y1 - 1 : CY;
       int x0 = rowX0[yc], w = rowX1[yc] - x0;
-      if (w <= 0) continue;
-      glassRenderSlideBand(y, y1 - y, x0, w, pageA, pageB, slide.axis, slide.sign, px, bandBuf);
-      gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, y1 - y);
+      if (w > 0 && n < 64) strips[n++] = {x0, y, w, y1 - y};
+    }
+    if (n > 0) {
+      uint16_t *bufs[2] = {bandBuf, bandBuf2};
+      gwJob = {1, strips[0].y0, strips[0].h, strips[0].x0, strips[0].w, pageA, pageB, slide.axis, slide.sign, px, bufs[0], {}};
+      xSemaphoreGive(gwStartSem);
+      for (int i = 0; i < n; i++) {
+        xSemaphoreTake(gwDoneSem, portMAX_DELAY);
+        uint16_t *readyBuf = bufs[i & 1];
+        if (i + 1 < n) {
+          gwJob = {1, strips[i + 1].y0, strips[i + 1].h, strips[i + 1].x0, strips[i + 1].w, pageA, pageB, slide.axis, slide.sign, px, bufs[(i + 1) & 1], {}};
+          xSemaphoreGive(gwStartSem);
+        }
+        gfx->draw16bitBeRGBBitmap(strips[i].x0, strips[i].y0, readyBuf, strips[i].w, strips[i].h);
+      }
     }
     return;
   }
@@ -2479,6 +2712,22 @@ void loop() {
         dirty = true;
         Serial.printf("theme: %s\n", cfg.glassUi ? "Glass" : "Pixel");
       }
+      else if (line.startsWith("@@FACE ")) {
+        String fm = line.substring(7);
+        fm.trim();
+        wake();
+        screen = HOME;
+        glassFaceMode = (fm != "dial");
+        if (fm == "auto" || fm == "dial") eyeForceMood = -1;
+        else if (fm == "idle") eyeForceMood = EYE_IDLE;
+        else if (fm == "happy" || fm == "done") eyeForceMood = EYE_HAPPY;
+        else if (fm == "focused" || fm == "running") eyeForceMood = EYE_FOCUSED;
+        else if (fm == "waiting") eyeForceMood = EYE_WAITING;
+        else if (fm == "sleepy") eyeForceMood = EYE_SLEEPY;
+        else if (fm == "error") eyeForceMood = EYE_ERROR;
+        dirty = true;
+        Serial.printf("face: mode=%d mood=%d\n", (int)glassFaceMode, eyeForceMood);
+      }
       else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d audio=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAudioSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
       else if (line.startsWith("@@VCAP ")) {  // dev: "@@VCAP live|committed|partial" or "text|final|" or "sent||"
         String rest = line.substring(7);
@@ -2620,7 +2869,8 @@ void loop() {
       }
     }
     lastActiveMs = now;
-    if (zone == 0 && screen == HOME) lookAt(tx[0], ty[0]);
+    if (screen == HOME && cfg.glassUi && glassFaceMode) glassLookAt(tx[0], ty[0]);
+    if (zone == 0 && screen == HOME && !cfg.glassUi) lookAt(tx[0], ty[0]);
 
     float mv = hypotf((float)(tx[0] - startX), (float)(ty[0] - startY));
     if (mv > maxMove) maxMove = mv;
@@ -2670,8 +2920,25 @@ void loop() {
     if (touchDown && tapValid && maxMove < 14) {  // a tap (released without moving)
       if (screen == THREADS) pickTap(startX, startY);
       else if (screen == TLIST) chatListTap(startX, startY);
-      else if (screen == HOME && cfg.glassUi && startY >= 324 && startY <= 368 && abs(startX - CX) < 110) { screen = BATTERY; dirty = true; }  // Glass: tap BLE/battery line -> Battery screen
-      else if (screen == HOME && ((cfg.glassUi && abs(startX - CX) < 130 && startY >= 140 && startY <= 320) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) { sel++; dirty = true; }  // next limit
+      else if (screen == HOME && cfg.glassUi && startY >= 296 && startY <= 350 && abs(startX - CX) < 110) {
+        if (glassFaceMode) { glassFaceMode = false; dirty = true; }  // tap pill on face -> Usage Dial / Pair
+        else { screen = BATTERY; dirty = true; }  // tap meta line on dial -> Battery screen
+      }
+      else if (screen == HOME && ((cfg.glassUi && abs(startX - CX) < 130 && startY >= 140 && startY <= 295) || (!cfg.glassUi && startY >= 378 && startY <= 452 && abs(startX - CX) < 150))) {
+        if (cfg.glassUi && !glassFaceMode) {
+          int n;
+          portENTER_CRITICAL(&dataMux);
+          n = data.n;
+          portEXIT_CRITICAL(&dataMux);
+          if (n <= 1) glassFaceMode = true;
+          else { sel++; if ((sel % n) == 0) glassFaceMode = true; }
+        } else if (cfg.glassUi && glassFaceMode) {
+          glassFaceMode = false;
+        } else {
+          sel++;
+        }
+        dirty = true;
+      }
       else if (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto && startY >= 50 && startY <= 82 && startX >= V_TEXT_X && startX <= V_TEXT_X + V_TEXT_W) {
         threadsReturn = VOICE; thrScroll = 0; screen = THREADS; dirty = true;  // tap the title: change the chat
       }
@@ -2966,7 +3233,7 @@ void loop() {
   } else if (cfg.glassUi && glassIsReady() && power == AWAKE && !touchDown) {
     // Smooth Liquid Glass animation while never starving touch or swipe gestures!
     static uint32_t lastGlassMs = 0;
-    uint32_t cadence = (pttHeld || screen == VOICE || screen == SETUP) ? 16 : 33;
+    uint32_t cadence = (pttHeld || screen == VOICE || screen == SETUP || (screen == HOME && glassFaceMode)) ? 16 : 30;
     if (now - lastGlassMs >= cadence) {
       lastGlassMs = now;
       static Data gd;
@@ -2978,9 +3245,11 @@ void loop() {
         pushGlassFull(bg, gp);
       } else {
         // Pure-rim screens keep all UI strictly inside r < 164: pass nullptr to skip all PSRAM srcRow reads!
+        bool showEyes = (screen == HOME && glassFaceMode && !pttHeld && !(chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS));
         bool pureRim = (screen == HOME && !pttHeld) || screen == SETUP || screen == BATTERY ||
                        (screen == VOICE && vs == V_DONE);
-        pushGlassRimOnly(pureRim ? nullptr : bg, gp);
+        GlassEyeParams ep = showEyes ? glassEyeParamsFor(gd, now, power == DIMMED) : GlassEyeParams{};
+        pushGlassRimAndEyes(pureRim ? nullptr : bg, gp, showEyes, ep);
       }
     }
   }

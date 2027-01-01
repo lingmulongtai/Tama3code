@@ -137,5 +137,23 @@ int main(int argc, char **argv) {
     writePpm(outDir + "/sim_stage_" + std::to_string(i) + ".ppm", outBe.data());
   }
 
+  // 10) Liquid Glass Companion Eyes (@ahm3dhub inspired: Idle / Look Right / Happy / Waiting / Sleepy)
+  struct EyeDemo { const char *tag; GlassMood rm; GlassEyeParams ep; const char *top; const char *pill; };
+  const EyeDemo eyeDemos[4] = {
+      {"eye_idle", GLASS_IDLE, {EYE_IDLE, 0.0f, 0.0f, 0.0f, 0.0f}, "CODEX", "78%"},
+      {"eye_look", GLASS_IDLE, {EYE_IDLE, 0.72f, 0.0f, 0.0f, 0.0f}, "CODEX", "78%"},
+      {"eye_happy", GLASS_DONE, {EYE_HAPPY, 0.0f, 0.0f, 0.0f, 0.0f}, "DONE", "78%"},
+      {"eye_sleepy", GLASS_WAITING, {EYE_SLEEPY, 0.0f, 0.1f, 0.0f, 0.0f}, "WAITING", "48%"},
+  };
+  for (int i = 0; i < 4; i++) {
+    glassClear(src.data());
+    glassDrawText(src.data(), GLASS_FONT_SMALL, eyeDemos[i].top, GLASS_CX, 118, glassRgb565(98, 112, 136), 1);
+    glassDrawCompanionEyes(src.data(), eyeDemos[i].ep);
+    glassDrawPill(src.data(), GLASS_CX - 48, 304, 96, 30, 15, glassRgb565(18, 22, 32), glassRgb565(56, 68, 92), 140);
+    glassDrawTextCentered(src.data(), GLASS_FONT_SMALL, eyeDemos[i].pill, GLASS_CX, 319, WHITE);
+    renderFull(src.data(), outBe.data(), {eyeDemos[i].rm, 1.4f + i * 0.6f, -1.0f, 0.0f, 0.25f, 0});
+    writePpm(outDir + "/sim_" + eyeDemos[i].tag + ".ppm", outBe.data());
+  }
+
   return 0;
 }

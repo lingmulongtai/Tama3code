@@ -76,7 +76,37 @@ void glassDrawIconCheck(uint16_t *fb, int cx, int cy, float size, uint16_t color
 void glassDrawIconSendArrow(uint16_t *fb, int cx, int cy, float size, uint16_t color);
 void glassDrawIconCancelX(uint16_t *fb, int cx, int cy, float size, uint16_t color);
 
-// Prepare per-frame 256-angle caustic ribbon curves + wave envelope (<0.06 ms).
+// Expressive Liquid Glass glowing companion eyes (inspired by @ahm3dhub round AMOLED dial).
+enum GlassEyeMood : uint8_t {
+  EYE_IDLE = 0,     // luminous sapphire-white glowing pill eyes + tiny smile
+  EYE_HAPPY = 1,    // emerald glowing upward smile arcs (^ ^) for done / sent
+  EYE_FOCUSED = 2,  // slightly narrowed active eyes glancing while agent works
+  EYE_WAITING = 3,  // wide attentive eyes with warm golden tint (approval needed)
+  EYE_SLEEPY = 4,   // calm half-closed horizontal pill eyes before dimming
+  EYE_ERROR = 5,    // soft coral worried eyes
+};
+
+struct GlassEyeParams {
+  GlassEyeMood mood = EYE_IDLE;
+  float lookX = 0.0f;    // -1..+1 horizontal gaze offset
+  float lookY = 0.0f;    // -1..+1 vertical gaze offset
+  float blink = 0.0f;    // 0 = open, 1 = fully closed blink
+  float bobY = 0.0f;     // gentle vertical breathing offset in px
+};
+
+static constexpr int EYE_BOX_X = 132;
+static constexpr int EYE_BOX_Y = 148;
+static constexpr int EYE_BOX_W = 202;  // even width for CO5300 QSPI window
+static constexpr int EYE_BOX_H = 140;  // even height
+
+// Draw companion eyes directly into LE RGB565 framebuffer (for full static frames / simulator).
+void glassDrawCompanionEyes(uint16_t *fb, const GlassEyeParams &ep);
+
+// Render one horizontal band [y0, y0 + h) of the companion eye box directly into BE RGB565 outBe
+// (used for ultra-fast partial QSPI eye animation at 50+ FPS without touching full framebuffer).
+void glassRenderCompanionBand(int y0, int h, const GlassEyeParams &ep, uint16_t *outBe);
+
+// Prepare per-frame 128-angle caustic ribbon curves + SRAM polar cache (<1.5 ms on ESP32-S3).
 void glassBeginFrame(const GlassFrameParams &params);
 
 // Query circular glass span and flat interior span for fast partial-update DMA.
