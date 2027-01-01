@@ -8,6 +8,7 @@
 
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
+#include "adpcm.h"
 #include "battery.h"
 #include "ble_link.h"
 #include "glass_fx.h"
@@ -159,6 +160,7 @@ struct Data {
   uint32_t vid = 0;  // voice session id from the bridge (0 = none)
   char vst[12] = "";
   char vtext[1536] = "";
+  char vpartial[512] = "";  // tentative trailing words while speaking live
   char vto[64] = "";
   char verr[64] = "";
   uint8_t vrun = 0;  // the chosen chat is working right now (steer / queue choice)
@@ -280,7 +282,10 @@ static void applyJson(const char *json, uint8_t src) {
   if (v) {
     d.vid = v["id"] | 0;
     strlcpy(d.vst, v["st"] | "", sizeof d.vst);
-    u8cpy(d.vtext, v["text"] | "", sizeof d.vtext);
+    const char *committed = v["c"] | (const char *)nullptr;
+    const char *fullText = v["text"] | "";
+    u8cpy(d.vtext, committed ? committed : fullText, sizeof d.vtext);
+    u8cpy(d.vpartial, v["p"] | "", sizeof d.vpartial);
     u8cpy(d.vto, v["to"] | "", sizeof d.vto);
     strlcpy(d.verr, v["err"] | "", sizeof d.verr);
     d.vrun = v["run"] | 0;
@@ -629,12 +634,20 @@ static void drawSetup() {
 enum VState { V_NONE, V_REC, V_UP, V_TEXT, V_SENDING, V_DONE, V_ERR };
 static VState vs = V_NONE;
 static uint32_t vsMs = 0, vId = 0, vBaseId = 0;
-static char vText[1536], vTo[64], vErr[64];
+static char vText[1536], vPartial[512], vTo[64], vErr[64];
 static uint8_t vRun = 0;  // chosen chat is working now: offer QUEUE / STEER instead of SEND
+static float voiceCancelDrag = 0.0f;  // 0..1 swipe-down cancel preview intensity in Glass mode
 static const uint32_t VOICE_CONFIRM_MS = 3000;
 static char detId[64] = "";      // chat shown in the detail view
 static char voiceTo[64] = "";    // a recording made from the detail view goes to this chat
 static Screen voiceReturn = HOME;  // where the voice flow ends up afterwards
+
+// Real-time BLE IMA ADPCM streaming state (ESP32-S3 -> GlassCode over TAMA_BLE_AUDIO_UUID).
+static bool bleVoiceActive = false;
+static uint16_t bleVoiceSession = 0;
+static uint16_t bleVoiceSeq = 0;
+static size_t bleVoiceSentSamples = 0;
+static ImaAdpcmState bleAdpcm;
 
 static const uint8_t *JP_FONT = u8g2_font_b16_t_japanese3;  // 16 px at 1x: crisp, and the most kanji
 static const int JP_LINE_H = 21, V_VISIBLE = 11, V_TEXT_X = 93, V_TEXT_W = 280, V_TEXT_Y = 92;
@@ -842,22 +855,123 @@ static void drawGlassChatList(const Data &d);
 static void drawGlassPrs(const Data &d);
 
 // ---------------------------------------------------------------- Liquid Glass UI screens
-static const uint16_t G_WHITE = glassRgb565(245, 248, 255);
+static const uint16_t G_WHITE = glassRgb565(246, 249, 255);
 static const uint16_t G_DIM = glassRgb565(138, 150, 172);
-static const uint16_t G_MINT = glassRgb565(72, 238, 185);
-static const uint16_t G_BLUE = glassRgb565(92, 168, 255);
-static const uint16_t G_AMBER = glassRgb565(250, 185, 82);
-static const uint16_t G_CORAL = glassRgb565(248, 102, 98);
-static const uint16_t G_PILL = glassRgb565(22, 27, 38);
-static const uint16_t G_PILL_HI = glassRgb565(30, 40, 58);
+static const uint16_t G_MINT = glassRgb565(56, 240, 184);
+static const uint16_t G_BLUE = glassRgb565(42, 136, 255);
+static const uint16_t G_AMBER = glassRgb565(255, 168, 56);
+static const uint16_t G_CORAL = glassRgb565(255, 76, 62);
+static const uint16_t G_PILL = glassRgb565(20, 25, 36);
+static const uint16_t G_PILL_HI = glassRgb565(28, 38, 56);
 static const uint16_t G_BORDER = glassRgb565(76, 94, 126);
+
+static bool hasLiveCaptionText() {
+  return vText[0] != 0 || vPartial[0] != 0;
+}
+
+static bool isAsciiOnly(const char *s) {
+  if (!s) return true;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p >= 0x80) return false;
+  }
+  return true;
+}
+
+// Render centered live captions in Glass mode:
+// - Pure ASCII uses crisp 4-bit AA Inter Bold (44px / 36px) + optical halation matching the reference.
+// - UTF-8 Japanese uses 2x scaled u8g2 Japanese font centered cleanly inside the glass ring,
+//   with committed text in bright white and tentative partial words in soft translucent gray.
+static void drawGlassLiveCaptionsAny(const char *committed, const char *partial, int cy, uint8_t textAlpha) {
+  if (isAsciiOnly(committed) && isAsciiOnly(partial)) {
+    glassDrawLiveCaptions(bg, committed, partial, cy, textAlpha);
+    return;
+  }
+  // Combine committed + partial and wrap at 1x width = 148 px (296 px at 2x scale).
+  char full[1536];
+  size_t cLen = committed ? strlen(committed) : 0;
+  size_t pLen = partial ? strlen(partial) : 0;
+  if (cLen >= sizeof(full) - 1) cLen = sizeof(full) - 1;
+  memcpy(full, committed ? committed : "", cLen);
+  size_t off = cLen;
+  if (pLen > 0 && off + 1 < sizeof(full)) {
+    size_t copyP = pLen < sizeof(full) - 1 - off ? pLen : sizeof(full) - 1 - off;
+    memcpy(full + off, partial, copyP);
+    off += copyP;
+  }
+  full[off] = 0;
+  if (off == 0) return;
+
+  int starts[32], lens[32];
+  int nl = wrapText(full, 146, starts, lens, 32);
+  if (nl <= 0) return;
+
+  // Keep the latest 5 lines so live speech always stays centered inside the round glass.
+  int firstLine = nl > 5 ? nl - 5 : 0;
+  int shownLines = nl - firstLine;
+  const int pitch = 36;
+  int totalH = shownLines * pitch;
+  int y0 = cy - totalH / 2 + 26;
+
+  uint8_t cr = (uint8_t)((244 * textAlpha) >> 8);
+  uint8_t cg = (uint8_t)((248 * textAlpha) >> 8);
+  uint8_t cb = (uint8_t)((255 * textAlpha) >> 8);
+  uint16_t colCommitted = glassRgb565(cr, cg, cb);
+  uint8_t pr = (uint8_t)((132 * textAlpha) >> 8);
+  uint8_t pg = (uint8_t)((146 * textAlpha) >> 8);
+  uint8_t pb = (uint8_t)((172 * textAlpha) >> 8);
+  uint16_t colPartial = glassRgb565(pr, pg, pb);
+
+  cv->setFont(JP_FONT);
+  cv->setTextSize(2);
+  cv->setUTF8Print(true);
+  for (int i = 0; i < shownLines; i++) {
+    int li = firstLine + i;
+    int s0 = starts[li];
+    int len = lens[li];
+    if (len <= 0) continue;
+    char lineBuf[192];
+    int n = len < 191 ? len : 191;
+    memcpy(lineBuf, full + s0, n);
+    lineBuf[n] = 0;
+
+    int16_t bx1, by1;
+    uint16_t bw, bh;
+    cv->getTextBounds(lineBuf, 0, 0, &bx1, &by1, &bw, &bh);
+    int penX = CX - (bx1 + (int)bw) / 2;
+    int baseY = y0 + i * pitch;
+
+    if ((size_t)s0 >= cLen) {
+      cv->setTextColor(colPartial);
+      cv->setCursor(penX, baseY);
+      cv->print(lineBuf);
+    } else if ((size_t)(s0 + n) <= cLen) {
+      cv->setTextColor(colCommitted);
+      cv->setCursor(penX, baseY);
+      cv->print(lineBuf);
+    } else {
+      // Line spans committed -> partial boundary: draw committed prefix bright, partial suffix dim.
+      int split = (int)(cLen - (size_t)s0);
+      char cPart[192], pPart[192];
+      memcpy(cPart, lineBuf, split);
+      cPart[split] = 0;
+      strlcpy(pPart, lineBuf + split, sizeof pPart);
+      cv->setTextColor(colCommitted);
+      cv->setCursor(penX, baseY);
+      cv->print(cPart);
+      cv->setTextColor(colPartial);
+      cv->print(pPart);
+    }
+  }
+  cv->setTextSize(1);
+  cv->setUTF8Print(false);
+}
 
 static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
   GlassFrameParams p;
   p.timeSec = now * 0.001f;
   p.gaugeFrac = -1.0f;
   p.waveAmp = 0.0f;
-  p.pulse = 0.0f;
+  p.voiceEnergy = 0.0f;
   p.refractStrength = 255;
 
   if (holdFrac >= 0.0f) {
@@ -866,28 +980,53 @@ static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
     return p;
   }
   if (pttHeld || (screen == VOICE && vs == V_REC)) {
-    p.mood = GLASS_ACTIVE;
     float lvl = (float)micLevel() / 10000.0f;
-    p.waveAmp = constrain(0.42f + lvl * 0.58f, 0.42f, 1.0f);
-    p.pulse = constrain(lvl, 0.0f, 1.0f);
+    if (voiceCancelDrag > 0.25f) {
+      p.mood = GLASS_CANCEL;
+      p.voiceEnergy = 0.9f;
+      return p;
+    }
+    if (hasLiveCaptionText()) {
+      // Reference 00:05.2: once live words arrive, switch from central waveform to braiding caustic ring!
+      p.mood = GLASS_CAPTIONS;
+      p.waveAmp = 0.0f;
+      p.voiceEnergy = constrain(0.45f + lvl * 0.55f, 0.45f, 1.0f);
+    } else {
+      // Reference 00:01-00:02: central liquid-glass plasma wave while waiting for first words.
+      p.mood = GLASS_ACTIVE;
+      p.waveAmp = constrain(0.45f + lvl * 0.55f, 0.45f, 1.0f);
+      p.voiceEnergy = constrain(lvl, 0.0f, 1.0f);
+    }
     return p;
   }
   if (screen == SETUP) {
     p.mood = bleIsSubscribed() ? GLASS_DONE : GLASS_PAIRING;
-    p.pulse = 0.25f;
+    p.voiceEnergy = 0.25f;
     return p;
   }
   if (screen == VOICE) {
-    if (vs == V_UP || vs == V_SENDING) {
-      p.mood = GLASS_ACTIVE;
-      p.waveAmp = 0.55f;
-      p.pulse = 0.35f;
+    if (voiceCancelDrag > 0.25f && (vs == V_TEXT || vs == V_UP)) {
+      p.mood = GLASS_CANCEL;
+      p.voiceEnergy = 0.9f;
+    } else if (vs == V_UP) {
+      if (hasLiveCaptionText()) {
+        p.mood = GLASS_CAPTIONS;
+        p.voiceEnergy = 0.72f;
+      } else {
+        p.mood = GLASS_ACTIVE;
+        p.waveAmp = 0.58f;
+        p.voiceEnergy = 0.45f;
+      }
+    } else if (vs == V_SENDING) {
+      p.mood = GLASS_CAPTIONS;
+      p.voiceEnergy = 0.55f;
     } else if (vs == V_DONE) {
       p.mood = GLASS_DONE;
-      p.pulse = 0.4f;
+      p.voiceEnergy = 0.35f;
     } else if (vs == V_ERR) {
       p.mood = GLASS_ERROR;
     } else {
+      // Reference q_send: calm inset crystal crescent once final transcript is ready to send.
       p.mood = GLASS_IDLE;
       if (vs == V_TEXT && cfg.voiceAuto) {
         float left = 1.0f - (float)(now - vsMs) / VOICE_CONFIRM_MS;
@@ -902,7 +1041,7 @@ static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
   }
   if (screen == HOME) {
     if (!strcmp(d.activity, "waiting")) p.mood = GLASS_WAITING;
-    else if (!strcmp(d.activity, "running")) { p.mood = GLASS_ACTIVE; p.pulse = 0.35f; }
+    else if (!strcmp(d.activity, "running")) { p.mood = GLASS_ACTIVE; p.voiceEnergy = 0.35f; }
     else if (!strcmp(d.activity, "failed")) p.mood = GLASS_ERROR;
     else if (!strcmp(d.activity, "done")) p.mood = GLASS_DONE;
     else p.mood = GLASS_IDLE;
@@ -921,13 +1060,16 @@ static void drawGlassBattery() {
   bool full = vbusIn && !batCharging && batPct >= 95;
   uint16_t fillC = batCharging ? G_BLUE : full ? G_MINT : batPct > 20 ? G_WHITE : G_CORAL;
   if (batPresent) {
-    glassDrawIconBattery(bg, CX, 174, 1.25f, batPct, batCharging, glassRgb565(185, 198, 220), fillC);
+    // Reference 00:18.2: compact white battery icon + bold 52px percentage.
+    glassDrawIconBattery(bg, CX, 188, 1.12f, batPct, batCharging, glassRgb565(225, 232, 245), fillC);
     char pc[12];
     if (full) snprintf(pc, sizeof pc, "100%%");
     else snprintf(pc, sizeof pc, "%d%%", batPct);
-    glassDrawTextCentered(bg, GLASS_FONT_HERO, pc, CX, 250, G_WHITE);
-    const char *sub = batCharging ? "Charging" : full ? "Fully charged" : vbusIn ? "USB power" : "On battery";
-    glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 316, batCharging ? G_BLUE : full ? G_MINT : G_DIM, 1);
+    glassDrawTextCentered(bg, GLASS_FONT_STAT, pc, CX, 248, G_WHITE);
+    if (batCharging || full) {
+      glassDrawText(bg, GLASS_FONT_SMALL, batCharging ? "Charging" : "Fully charged",
+                    CX, 304, batCharging ? G_BLUE : G_MINT, 1);
+    }
   } else {
     glassDrawTextCentered(bg, GLASS_FONT_TITLE, vbusIn ? "USB Power" : "No Battery", CX, CY, G_WHITE);
   }
@@ -936,7 +1078,11 @@ static void drawGlassBattery() {
 static void drawGlassHome(const Data &d) {
   uint32_t now = millis();
   if (pttHeld) {
-    glassDrawText(bg, GLASS_FONT_SMALL, "Listening", CX, 344, G_DIM, 1);
+    if (hasLiveCaptionText()) {
+      uint8_t ta = voiceCancelDrag > 0.25f ? 92 : 255;
+      drawGlassLiveCaptionsAny(vText, vPartial, voiceCancelDrag > 0.25f ? CY - 14 : CY, ta);
+      if (voiceCancelDrag > 0.25f) glassDrawIconCancelX(bg, CX, 328, 36.0f, G_CORAL);
+    }
     return;
   }
   if (chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS) {
@@ -946,17 +1092,18 @@ static void drawGlassHome(const Data &d) {
   if (d.n == 0) {
     if (bleIsConnected()) {
       glassDrawIconMic(bg, CX, 178, 1.25f, G_WHITE);
-      glassDrawTextCentered(bg, GLASS_FONT_TITLE, d.ok ? "No limits" : "Syncing", CX, 248, G_WHITE);
+      glassDrawTextCentered(bg, GLASS_FONT_TITLE, d.ok ? "Hold to talk" : "Syncing", CX, 248, G_WHITE);
       glassDrawText(bg, GLASS_FONT_SMALL, "GlassCode connected", CX, 294, G_BLUE, 1);
     } else {
-      glassDrawIconBluetooth(bg, CX, 174, 42.0f, G_WHITE);
-      glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Pair in GlassCode", CX, 246, G_WHITE);
-      glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 294, G_BLUE, 1);
+      glassDrawIconBluetooth(bg, CX, 154, 52.0f, G_BLUE);
+      glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Ready to", CX, 224, G_WHITE);
+      glassDrawTextCentered(bg, GLASS_FONT_TITLE, "pair", CX, 272, G_WHITE);
+      glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 324, G_DIM, 1);
     }
     char meta[24];
     if (batPresent) snprintf(meta, sizeof meta, "%s %d%%", batCharging ? "CHG" : "BAT", batPct);
     else snprintf(meta, sizeof meta, "USB");
-    glassDrawText(bg, GLASS_FONT_SMALL, meta, CX, 352, G_DIM, 1);
+    glassDrawText(bg, GLASS_FONT_SMALL, meta, CX, 358, G_DIM, 1);
     return;
   }
 
@@ -971,10 +1118,10 @@ static void drawGlassHome(const Data &d) {
   if (na) snprintf(bot, sizeof bot, "Unavailable");
   else { remainOf(a, rem, sizeof rem); snprintf(bot, sizeof bot, "Resets in %s", rem); }
 
-  glassDrawText(bg, GLASS_FONT_BODY, nm, CX, 152, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_BODY, nm, CX, 162, G_DIM, 1);
   uint16_t pctCol = na ? G_DIM : dispLeft > 25 ? G_WHITE : dispLeft > 10 ? G_AMBER : G_CORAL;
   glassDrawTextCentered(bg, GLASS_FONT_HERO, pc, CX, CY - 4, pctCol);
-  glassDrawText(bg, GLASS_FONT_BODY, holdFrac >= 0 ? "Hold for settings" : bot, CX, 304,
+  glassDrawText(bg, GLASS_FONT_SMALL, holdFrac >= 0 ? "Hold for settings" : bot, CX, 294,
                 holdFrac >= 0 ? G_WHITE : G_DIM, 1);
 
   bool ok = linkFresh();
@@ -985,32 +1132,34 @@ static void drawGlassHome(const Data &d) {
   if (batPresent) snprintf(meta, sizeof meta, "%s · %d%%", linkStr, batPct);
   else snprintf(meta, sizeof meta, "%s · USB", linkStr);
   int mw = glassMeasureText(GLASS_FONT_SMALL, meta);
-  glassDrawDot(bg, (float)(CX - mw / 2 - 10), 344.0f, 3.8f, dotC);
-  glassDrawText(bg, GLASS_FONT_SMALL, meta, CX + 6, 349, G_DIM, 1);
+  glassDrawDot(bg, (float)(CX - mw / 2 - 10), 332.0f, 3.6f, dotC);
+  glassDrawText(bg, GLASS_FONT_SMALL, meta, CX + 6, 337, G_DIM, 1);
 
   int n = d.n > 8 ? 8 : d.n, gap = 12, x0 = CX - (n - 1) * gap / 2;
   for (int i = 0; i < n; i++) {
-    glassDrawDot(bg, (float)(x0 + i * gap), 382.0f, i == sel ? 3.2f : 2.4f,
+    glassDrawDot(bg, (float)(x0 + i * gap), 368.0f, i == sel ? 3.0f : 2.2f,
                  i == sel ? G_WHITE : glassRgb565(64, 72, 88));
   }
 }
 
 static void drawGlassSetup() {
   if (bleIsSubscribed()) {
-    glassDrawIconCheck(bg, CX, 168, 52.0f, G_MINT);
-    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Connected", CX, 240, G_WHITE);
+    glassDrawIconCheck(bg, CX, 174, 50.0f, G_MINT);
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Connected", CX, 244, G_WHITE);
     char sub[36];
     snprintf(sub, sizeof sub, "%s · MTU %u", bleDeviceName(), (unsigned)bleMtu());
-    glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 294, G_DIM, 1);
-    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to return", CX, 356, G_DIM, 1);
+    glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 296, G_DIM, 1);
+    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to return", CX, 344, G_DIM, 1);
     return;
   }
-  glassDrawIconBluetooth(bg, CX, 164, 46.0f, G_WHITE);
-  glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Ready to", CX, 232, G_WHITE);
+  // Reference 00:13.5: vivid sapphire Bluetooth icon + bold "Ready to / pair".
+  glassDrawIconBluetooth(bg, CX, 152, 54.0f, G_BLUE);
+  glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Ready to", CX, 224, G_WHITE);
   glassDrawTextCentered(bg, GLASS_FONT_TITLE, "pair", CX, 272, G_WHITE);
-  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 330, G_BLUE, 1);
-  glassDrawText(bg, GLASS_FONT_SMALL, bleIsConnected() ? "Handshaking..." : "GlassCode > Settings",
-                CX, 360, G_DIM, 1);
+  glassDrawText(bg, GLASS_FONT_SMALL, bleDeviceName(), CX, 326, G_DIM, 1);
+  if (bleIsConnected()) {
+    glassDrawText(bg, GLASS_FONT_SMALL, "Handshaking...", CX, 352, G_BLUE, 1);
+  }
 }
 
 static void drawGlassBars(const Data &d) {
@@ -1077,15 +1226,29 @@ static void drawGlassSettings() {
 
 static void drawGlassVoice() {
   if (vs == V_REC) {
-    glassDrawText(bg, GLASS_FONT_SMALL, "Listening", CX, 344, G_DIM, 1);
+    if (hasLiveCaptionText()) {
+      uint8_t ta = voiceCancelDrag > 0.25f ? 92 : 255;
+      drawGlassLiveCaptionsAny(vText, vPartial, voiceCancelDrag > 0.25f ? CY - 14 : CY, ta);
+      if (voiceCancelDrag > 0.25f) glassDrawIconCancelX(bg, CX, 328, 36.0f, G_CORAL);
+    }
     return;
   }
-  if (vs == V_UP || vs == V_SENDING) {
-    glassDrawText(bg, GLASS_FONT_BODY, vs == V_UP ? "Transcribing..." : "Sending...", CX, 342, G_WHITE, 1);
+  if (vs == V_UP) {
+    if (hasLiveCaptionText()) {
+      uint8_t ta = voiceCancelDrag > 0.25f ? 92 : 255;
+      drawGlassLiveCaptionsAny(vText, vPartial, voiceCancelDrag > 0.25f ? CY - 14 : CY, ta);
+      if (voiceCancelDrag > 0.25f) glassDrawIconCancelX(bg, CX, 328, 36.0f, G_CORAL);
+    }
+    return;
+  }
+  if (vs == V_SENDING) {
+    if (hasLiveCaptionText()) drawGlassLiveCaptionsAny(vText, nullptr, CY - 12, 165);
+    glassDrawText(bg, GLASS_FONT_SMALL, "Sending...", CX, 342, G_DIM, 1);
     return;
   }
   if (vs == V_DONE) {
-    glassDrawIconCheck(bg, CX, CY, 56.0f, G_MINT);
+    // Reference 00:09.1: hollow neon-outline emerald checkmark.
+    glassDrawIconCheck(bg, CX, CY, 50.0f, G_MINT);
     return;
   }
   if (vs == V_ERR) {
@@ -1095,35 +1258,24 @@ static void drawGlassVoice() {
   }
   if (vs != V_TEXT) return;
 
-  char to[96], tl[96];
-  snprintf(to, sizeof to, "> %s", vTo);
-  fitLine(to, vRun ? V_TEXT_W - 52 : V_TEXT_W, tl, sizeof tl);
-  jt(tl, V_TEXT_X, 58, G_DIM);
-  if (vRun) jt("作業中", V_TEXT_X + V_TEXT_W - 44, 58, G_AMBER);
-  cv->drawFastHLine(V_TEXT_X, 78, V_TEXT_W, G_PILL_HI);
-  for (int r = 0; r < V_VISIBLE; r++) {
-    int li = vScroll + r;
-    if (li >= vNLines) break;
-    char line[160];
-    int l = vLineLen[li] < 159 ? vLineLen[li] : 159;
-    memcpy(line, vText + vLineStart[li], l);
-    line[l] = 0;
-    jt(line, V_TEXT_X, V_TEXT_Y + r * JP_LINE_H, G_WHITE);
+  // Reference q_cancel / q_send: full-center bold captions + glowing cancel X on drag or send arrow below.
+  if (voiceCancelDrag > 0.25f) {
+    drawGlassLiveCaptionsAny(vText, nullptr, CY - 14, 92);
+    glassDrawIconCancelX(bg, CX, 326, 36.0f, G_CORAL);
+    return;
   }
+  drawGlassLiveCaptionsAny(vText, nullptr, CY - 18, 255);
   if (cfg.voiceAuto) {
-    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to cancel", CX, 402, G_DIM, 1);
+    glassDrawText(bg, GLASS_FONT_SMALL, "Tap to cancel", CX, 348, G_DIM, 1);
   } else if (vRun) {
     glassDrawPill(bg, BTN3_X[0], BTN_Y, BTN3_W, BTN_H, 12, G_PILL, G_CORAL, 180);
     glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Cancel", BTN3_X[0] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
-    glassDrawPill(bg, BTN3_X[1], BTN_Y, BTN3_W, BTN_H, 12, glassRgb565(24, 72, 58), G_MINT, 180);
+    glassDrawPill(bg, BTN3_X[1], BTN_Y, BTN3_W, BTN_H, 12, glassRgb565(20, 68, 54), G_MINT, 180);
     glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Queue", BTN3_X[1] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
     glassDrawPill(bg, BTN3_X[2], BTN_Y, BTN3_W, BTN_H, 12, glassRgb565(78, 52, 24), G_AMBER, 180);
     glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Steer", BTN3_X[2] + BTN3_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
   } else {
-    glassDrawPill(bg, BTN_CANCEL_X, BTN_Y, BTN_W, BTN_H, 12, G_PILL, G_CORAL, 180);
-    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Cancel", BTN_CANCEL_X + BTN_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
-    glassDrawPill(bg, BTN_SEND_X, BTN_Y, BTN_W, BTN_H, 12, glassRgb565(24, 72, 58), G_MINT, 180);
-    glassDrawTextCentered(bg, GLASS_FONT_SMALL, "Send", BTN_SEND_X + BTN_W / 2, BTN_Y + BTN_H / 2, G_WHITE);
+    glassDrawIconSendArrow(bg, CX, 342, 34.0f, G_WHITE);
   }
 }
 
@@ -1571,13 +1723,71 @@ static void resendChunks(const String &list) {
   Serial.printf("@@END %lu\n", (unsigned long)upChunks());
 }
 
+static void pumpBleVoiceAudio(bool flushAll) {
+  if (!bleVoiceActive || !bleIsAudioSubscribed()) return;
+  uint16_t mtu = bleMtu();
+  size_t maxPayload = mtu > 15 ? (size_t)(mtu - 3) : 20;
+  if (maxPayload > 240) maxPayload = 240;
+  size_t maxNibbles = maxPayload > 8 ? maxPayload - 8 : 0;
+  size_t chunkSamples = maxNibbles * 2;
+  if (chunkSamples > 448) chunkSamples = 448;  // 28 ms @ 16 kHz -> 232-byte packet
+  chunkSamples &= ~1u;
+  if (chunkSamples < 16) return;
+
+  uint8_t pkt[248];
+  const int16_t *pcm = micData();
+  int sentThisTick = 0;
+  while (sentThisTick < (flushAll ? 16 : 3)) {
+    size_t avail = micSamples();
+    if (avail <= bleVoiceSentSamples) break;
+    size_t rem = avail - bleVoiceSentSamples;
+    if (!flushAll && rem < chunkSamples) break;
+    size_t n = rem >= chunkSamples ? chunkSamples : (rem & ~1u);
+    if (n < 2) break;
+    size_t bytes = imaBuildAudioPacket(bleAdpcm, bleVoiceSession, bleVoiceSeq, pcm + bleVoiceSentSamples, n, pkt);
+    if (!bleSendAudioPacket(pkt, bytes)) break;
+    bleVoiceSeq++;
+    bleVoiceSentSamples += n;
+    sentThisTick++;
+    if (flushAll) delay(2);
+  }
+}
+
+static void startBleVoiceStream() {
+  if (useSerial() || !bleIsSubscribed() || !bleIsAudioSubscribed()) {
+    bleVoiceActive = false;
+    return;
+  }
+  bleVoiceSession = (uint16_t)((bleVoiceSession % 60000) + 1);
+  bleVoiceSeq = 0;
+  bleVoiceSentSamples = 0;
+  bleAdpcm.reset();
+  bleVoiceActive = true;
+  char cmd[96];
+  if (voiceTo[0]) snprintf(cmd, sizeof cmd, "@@VSTART %u %s", (unsigned)bleVoiceSession, voiceTo);
+  else snprintf(cmd, sizeof cmd, "@@VSTART %u", (unsigned)bleVoiceSession);
+  bleSendLine(cmd);
+}
+
+static void finishBleVoiceStream(bool aborted) {
+  if (!bleVoiceActive) return;
+  if (!aborted) pumpBleVoiceAudio(true);
+  char cmd[32];
+  snprintf(cmd, sizeof cmd, aborted ? "@@VABORT %u" : "@@VEND %u", (unsigned)bleVoiceSession);
+  bleSendLine(cmd);
+  bleVoiceActive = false;
+}
+
 static void startVoiceUpload() {
   if (useSerial()) {
     serialUploadPending = true;  // done by the loop after this frame is drawn
     return;
   }
-  // Phase 2 will stream IMA ADPCM audio over TAMA_BLE_AUDIO_UUID.
-  snprintf(vUpErr, sizeof vUpErr, bleIsSubscribed() ? "BLE voice: Phase 2" : "not linked to GlassCode");
+  if (bleVoiceActive) {
+    finishBleVoiceStream(false);
+    return;
+  }
+  snprintf(vUpErr, sizeof vUpErr, bleIsSubscribed() ? "BLE audio not ready" : "not linked to GlassCode");
   vUpFailed = true;
 }
 
@@ -1913,7 +2123,11 @@ void setup() {
 static void goHome() { screen = HOME; dirty = true; }
 // The voice flow is over: back to where it started (a chat's detail view shows the new message).
 static void endVoice() {
+  if (bleVoiceActive) finishBleVoiceStream(true);
   vs = V_NONE;
+  vText[0] = 0;
+  vPartial[0] = 0;
+  voiceCancelDrag = 0.0f;
   screen = voiceReturn == DETAIL && detId[0] ? DETAIL : HOME;
   voiceReturn = HOME;
   voiceTo[0] = 0;
@@ -1979,7 +2193,7 @@ static void pushSlideFrame(int px) {
     GlassFrameParams p = glassParamsFor(sd, millis());
     p.gaugeFrac = -1.0f;  // clean full crystal ring during edge-refracting page transitions
     p.waveAmp = 0.0f;
-    p.pulse = 0.25f;
+    p.voiceEnergy = 0.25f;
     glassBeginFrame(p);
     for (int y = 0; y < H; y += 8) {
       int y1 = y + 8 < H ? y + 8 : H;
@@ -2251,7 +2465,25 @@ void loop() {
         dirty = true;
         Serial.printf("theme: %s\n", cfg.glassUi ? "Glass" : "Pixel");
       }
-      else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
+      else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d audio=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAudioSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
+      else if (line.startsWith("@@VCAP ")) {  // dev: "@@VCAP live|committed|partial" or "text|final|" or "sent||"
+        String rest = line.substring(7);
+        int p1 = rest.indexOf('|');
+        int p2 = p1 >= 0 ? rest.indexOf('|', p1 + 1) : -1;
+        String st = p1 >= 0 ? rest.substring(0, p1) : rest;
+        String cm = (p1 >= 0 && p2 >= 0) ? rest.substring(p1 + 1, p2) : "";
+        String ptStr = p2 >= 0 ? rest.substring(p2 + 1) : "";
+        wake();
+        u8cpy(vText, cm.c_str(), sizeof vText);
+        u8cpy(vPartial, ptStr.c_str(), sizeof vPartial);
+        screen = VOICE;
+        if (st == "live") { vs = V_REC; }
+        else if (st == "text") { vs = V_TEXT; vsMs = now; wrapVoiceText(); }
+        else if (st == "sent") { vs = V_DONE; vsMs = now; }
+        else if (st == "cancel") { voiceCancelDrag = 1.0f; vs = V_TEXT; }
+        else { endVoice(); }
+        dirty = true;
+      }
       else if (line.startsWith("@@PET ")) {  // dev: "@@PET <n>" shows pet n of the pack
         int i = line.substring(6).toInt();
         if (petSelect(i)) { cfg.pet = i; saveCfg(); } else petSelect(cfg.pet);
@@ -2352,7 +2584,16 @@ void loop() {
         else if (screen == BATTERY) { goHome(); }
         else if (screen == VOICE && vs == V_TEXT) {
           if (cfg.voiceAuto) { voiceCtl("CANCEL", vId); endVoice(); }
-          else {
+          else if (cfg.glassUi && !vRun) {
+            // Reference q_send: tap the bottom upward send arrow to send immediately;
+            // dragging downward previews crimson cancel & cancels on release.
+            if (ty[0] >= 306 && ty[0] <= 386 && abs(tx[0] - CX) <= 72) {
+              voiceCtl("SEND", vId, "");
+              vs = V_SENDING;
+              vsMs = now;
+              dirty = true;
+            }
+          } else {
             float dx = tx[0] - CX, dy = ty[0] - CY;
             bool inBand = ty[0] >= BTN_Y - 4 && ty[0] <= BTN_Y + BTN_H + 4 && dx * dx + dy * dy < 215.0f * 215.0f;
             int hit = -1;  // 0 cancel, 1 send/queue, 2 steer
@@ -2379,7 +2620,16 @@ void loop() {
       if (dir && beginSlide(dir)) { swiped = true; tapValid = false; zone = -1; }
     }
     if (slide.on && !slide.settling) dragSlide(slide.axis ? ty[0] - startY : tx[0] - startX);
-    bool scrollable = (screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS;
+    // Glass mode swipe-down-to-cancel preview while reviewing voice captions or recording.
+    if (cfg.glassUi && !slide.on && (screen == VOICE || pttHeld) && (vs == V_TEXT || vs == V_REC || vs == V_UP)) {
+      int dyDown = ty[0] - startY;
+      float nextDrag = dyDown > 26 ? constrain((float)(dyDown - 26) / 96.0f, 0.0f, 1.0f) : 0.0f;
+      if (fabsf(nextDrag - voiceCancelDrag) > 0.04f) {
+        voiceCancelDrag = nextDrag;
+        dirty = true;
+      }
+    }
+    bool scrollable = (!cfg.glassUi && screen == VOICE && vs == V_TEXT && !cfg.voiceAuto) || screen == THREADS || screen == TLIST || screen == DETAIL || screen == PRS;
     if (scrollable && tapValid) {
       float dx = tx[0] - CX, dy = ty[0] - CY;
       if (gMode == 1 && dx * dx + dy * dy > 80.0f * 80.0f) {
@@ -2413,6 +2663,16 @@ void loop() {
       }
     }
     if (slide.on && !slide.settling) releaseSlide();
+    if (voiceCancelDrag > 0.0f) {
+      bool doCancel = voiceCancelDrag >= 0.65f;
+      voiceCancelDrag = 0.0f;
+      if (doCancel) {
+        if (pttHeld) { pttHeld = false; micStop(); finishBleVoiceStream(true); endVoice(); }
+        else if (vs == V_TEXT || vs == V_UP) { voiceCtl("CANCEL", vId); endVoice(); }
+      } else {
+        dirty = true;
+      }
+    }
     preReady = false;
     touchDown = false; lastAng = NAN; angAccum = 0; tapValid = false;
   }
@@ -2425,15 +2685,25 @@ void loop() {
     if (bootDown || micRecording()) micBusyMs = now;
     else if (micIsOn() && now - micBusyMs > 3000) micPower(false);
   }
-  if (boot && bootDown && !pttHeld && vs == V_NONE && now - bootDownMs > 600) {
+  if (boot && bootDown && !pttHeld && vs == V_NONE && now - bootDownMs > 450) {
     wake();
     if (micStart()) {
       pttHeld = true;
       vs = V_REC;
+      vText[0] = 0;
+      vPartial[0] = 0;
+      voiceCancelDrag = 0.0f;
+      portENTER_CRITICAL(&dataMux);
+      vBaseId = data.vid;
+      portEXIT_CRITICAL(&dataMux);
       if (screen == DETAIL) { strlcpy(voiceTo, detId, sizeof voiceTo); voiceReturn = DETAIL; }
-      else { voiceTo[0] = 0; voiceReturn = HOME; screen = HOME; }  // the orange ring lives on the home screen
+      else { voiceTo[0] = 0; voiceReturn = HOME; screen = HOME; }
+      startBleVoiceStream();
       dirty = true;
     }
+  }
+  if (pttHeld && bleVoiceActive) {
+    pumpBleVoiceAudio(false);
   }
   if (!boot && bootDown) {
     bootDown = false;
@@ -2442,12 +2712,9 @@ void loop() {
       micStop();
       int peak = 0;
       { const int16_t *d = micData(); size_t n = micSamples(); for (size_t i = 0; i < n; i += 4) { int v = abs(d[i]); if (v > peak) peak = v; } }
-      if (micSamples() < MIC_RATE * 4 / 10) { vs = V_NONE; }  // under 0.4 s: ignore
-      else if (peak < 24) { strlcpy(vErr, "mic is silent", sizeof vErr); vs = V_ERR; vsMs = now; screen = VOICE; }
+      if (micSamples() < MIC_RATE * 4 / 10) { finishBleVoiceStream(true); vs = V_NONE; vText[0] = 0; vPartial[0] = 0; }  // under 0.4 s: ignore
+      else if (peak < 24 && !hasLiveCaptionText()) { finishBleVoiceStream(true); strlcpy(vErr, "mic is silent", sizeof vErr); vs = V_ERR; vsMs = now; screen = VOICE; }
       else {
-        portENTER_CRITICAL(&dataMux);
-        vBaseId = data.vid;
-        portEXIT_CRITICAL(&dataMux);
         vs = V_UP; vsMs = now; screen = VOICE; vUpFailed = false;
         startVoiceUpload();
       }
@@ -2548,8 +2815,23 @@ void loop() {
     strlcpy(lastAct, act, sizeof lastAct);
   }
 
-  // Voice session progress (driven by what the bridge reports).
-  if (vs == V_REC || pttHeld) lastActiveMs = now;  // never dim or sleep while recording
+  // Voice session progress (driven by live partial captions & final status from GlassCode / USB bridge).
+  if (vs == V_REC || pttHeld) {
+    lastActiveMs = now;  // never dim or sleep while recording
+    // Pull live streaming captions ("st": "live") while speaking!
+    portENTER_CRITICAL(&dataMux);
+    if (data.vid > vBaseId && !strcmp(data.vst, "live")) {
+      if (strcmp(vText, data.vtext) || strcmp(vPartial, data.vpartial)) {
+        strlcpy(vText, data.vtext, sizeof vText);
+        strlcpy(vPartial, data.vpartial, sizeof vPartial);
+        strlcpy(vTo, data.vto, sizeof vTo);
+        vRun = data.vrun;
+        vId = data.vid;
+        dirty = true;
+      }
+    }
+    portEXIT_CRITICAL(&dataMux);
+  }
   if (vs != V_NONE && vs != V_REC) {
     lastActiveMs = now;  // keep the screen on while a voice message is in flight
     uint32_t dvid;
@@ -2560,7 +2842,25 @@ void loop() {
     strlcpy(dst, data.vst, sizeof dst);
     if (vs == V_TEXT && dvid == vId && (strcmp(vTo, data.vto) || vRun != data.vrun)) { strlcpy(vTo, data.vto, sizeof vTo); vRun = data.vrun; dirty = true; }
     if (dvid > vBaseId && (vs == V_UP || vs == V_TEXT || vs == V_SENDING)) {
-      if (!strcmp(dst, "text") && vs != V_TEXT) { strlcpy(vText, data.vtext, sizeof vText); strlcpy(vTo, data.vto, sizeof vTo); vRun = data.vrun; vId = dvid; vs = V_TEXT; vsMs = now; needWrap = true; }
+      if (!strcmp(dst, "live") && vs == V_UP) {
+        if (strcmp(vText, data.vtext) || strcmp(vPartial, data.vpartial)) {
+          strlcpy(vText, data.vtext, sizeof vText);
+          strlcpy(vPartial, data.vpartial, sizeof vPartial);
+          strlcpy(vTo, data.vto, sizeof vTo);
+          vRun = data.vrun;
+          vId = dvid;
+          dirty = true;
+        }
+      } else if (!strcmp(dst, "text") && vs != V_TEXT) {
+        strlcpy(vText, data.vtext, sizeof vText);
+        vPartial[0] = 0;
+        strlcpy(vTo, data.vto, sizeof vTo);
+        vRun = data.vrun;
+        vId = dvid;
+        vs = V_TEXT;
+        vsMs = now;
+        needWrap = true;
+      }
       else if (!strcmp(dst, "sending") && vs != V_SENDING) { vs = V_SENDING; vsMs = now; }
       else if (!strcmp(dst, "sent")) { vs = V_DONE; vsMs = now; }
       else if (!strcmp(dst, "cancelled")) { vs = V_NONE; }
