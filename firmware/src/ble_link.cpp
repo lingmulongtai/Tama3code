@@ -32,13 +32,13 @@ static constexpr size_t RX_MAX_QUEUE = 8;
 static void startAdvertisingLocked() {
   if (!bleAdv || !advEnabled || connected) return;
   bleAdv->stop();
-  // Interval units are 0.625 ms. Fast pairing: 40-60 ms; normal idle: 150-220 ms.
+  // Interval units are 0.625 ms. Fast pairing: 20-40 ms; normal idle: 50-80 ms for instant discovery.
   if (pairingMode) {
-    bleAdv->setMinInterval(64);
-    bleAdv->setMaxInterval(96);
+    bleAdv->setMinInterval(32);
+    bleAdv->setMaxInterval(64);
   } else {
-    bleAdv->setMinInterval(240);
-    bleAdv->setMaxInterval(352);
+    bleAdv->setMinInterval(80);
+    bleAdv->setMaxInterval(128);
   }
   bleAdv->start();
 }
@@ -158,18 +158,24 @@ void bleInit() {
   bleServer->start();
 
   bleAdv = NimBLEDevice::getAdvertising();
+  bleAdv->enableScanResponse(true);
+
+  // Put Complete Local Name in the primary ADV packet so Android/iOS/macOS Bluetooth lists and
+  // passive BLE scanners ALWAYS see "Tama3code-XXXX" immediately.
   NimBLEAdvertisementData advData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  advData.setCompleteServices(NimBLEUUID(TAMA_BLE_SERVICE_UUID));
+  advData.setName(devName);
+  advData.setAppearance(0x00C0);  // Generic Watch / Wearable
   bleAdv->setAdvertisementData(advData);
 
+  // Put the 128-bit Tama3code service UUID in the Scan Response (requires enableScanResponse(true)).
   NimBLEAdvertisementData scanResp;
-  scanResp.setName(devName);
+  scanResp.setCompleteServices(NimBLEUUID(TAMA_BLE_SERVICE_UUID));
   bleAdv->setScanResponseData(scanResp);
 
   advEnabled = true;
   startAdvertisingLocked();
-  Serial.printf("ble: advertising as %s\n", devName);
+  Serial.printf("ble: advertising as %s (scanResp=1)\n", devName);
 }
 
 void blePoll(const std::function<void(const String &)> &onLine) {

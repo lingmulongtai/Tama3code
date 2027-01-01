@@ -2571,7 +2571,7 @@ void loop() {
   static float maxMove = 0, yAccum = 0;
   static bool tapValid = false;
   bool touching = false;
-  if (!lowPower && now - lastTouchMs > 20) {
+  if (!lowPower && now - lastTouchMs >= 10) {
     lastTouchMs = now;
     touching = touch.getPoint(tx, ty, 1) > 0;
   } else touching = touchDown;  // between polls keep the previous state
@@ -2963,18 +2963,25 @@ void loop() {
     dirty = false;
     lastDrawMs = now ? now : 1;
     drawStatic();
-  } else if (cfg.glassUi && glassIsReady() && power == AWAKE) {
-    // 60 FPS Liquid Glass rim / waveform animation without redundant static redraws.
+  } else if (cfg.glassUi && glassIsReady() && power == AWAKE && !touchDown) {
+    // Smooth Liquid Glass animation while never starving touch or swipe gestures!
     static uint32_t lastGlassMs = 0;
-    if (now - lastGlassMs >= 16) {
+    uint32_t cadence = (pttHeld || screen == VOICE || screen == SETUP) ? 16 : 33;
+    if (now - lastGlassMs >= cadence) {
       lastGlassMs = now;
       static Data gd;
       portENTER_CRITICAL(&dataMux);
       gd = data;
       portEXIT_CRITICAL(&dataMux);
       GlassFrameParams gp = glassParamsFor(gd, now);
-      if (gp.waveAmp > 0.015f) pushGlassFull(bg, gp);
-      else pushGlassRimOnly(bg, gp);
+      if (gp.waveAmp > 0.015f) {
+        pushGlassFull(bg, gp);
+      } else {
+        // Pure-rim screens keep all UI strictly inside r < 164: pass nullptr to skip all PSRAM srcRow reads!
+        bool pureRim = (screen == HOME && !pttHeld) || screen == SETUP || screen == BATTERY ||
+                       (screen == VOICE && vs == V_DONE);
+        pushGlassRimOnly(pureRim ? nullptr : bg, gp);
+      }
     }
   }
   if (serialUploadPending) {  // the "LISTENING..." frame is already on screen
