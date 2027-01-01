@@ -1,4 +1,5 @@
 #include "ble_link.h"
+#include "ble_ota.h"
 
 #include <NimBLEDevice.h>
 #include <esp_mac.h>
@@ -8,6 +9,7 @@ static NimBLEServer *bleServer = nullptr;
 static NimBLECharacteristic *rxChar = nullptr;
 static NimBLECharacteristic *txChar = nullptr;
 static NimBLECharacteristic *audioChar = nullptr;
+static NimBLECharacteristic *otaChar = nullptr;
 static NimBLEAdvertising *bleAdv = nullptr;
 
 static char devName[24] = "Tama3code";
@@ -65,6 +67,7 @@ class TamaServerCallbacks : public NimBLEServerCallbacks {
       rxAccum = "";
       xSemaphoreGive(rxMtx);
     }
+    otaOnBleDisconnect();
     Serial.printf("ble: disconnected (%s, reason=%d)\n", connInfo.getAddress().toString().c_str(), reason);
     startAdvertisingLocked();
   }
@@ -117,10 +120,20 @@ class TamaAudioCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+class TamaOtaCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &) override {
+    std::string val = characteristic->getValue();
+    if (val.empty()) return;
+    rxTotal += (uint32_t)val.size();
+    otaEnqueueChunk((const uint8_t *)val.data(), val.size());
+  }
+};
+
 static TamaServerCallbacks serverCb;
 static TamaRxCallbacks rxCb;
 static TamaTxCallbacks txCb;
 static TamaAudioCallbacks audioCb;
+static TamaOtaCallbacks otaCb;
 
 void bleInit() {
   if (bleServer) return;
@@ -155,6 +168,11 @@ void bleInit() {
       NIMBLE_PROPERTY::NOTIFY);
   audioChar->setCallbacks(&audioCb);
 
+  otaChar = svc->createCharacteristic(
+      TAMA_BLE_OTA_UUID,
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  otaChar->setCallbacks(&otaCb);
+
   bleServer->start();
 
   bleAdv = NimBLEDevice::getAdvertising();
@@ -182,6 +200,7 @@ void blePoll(const std::function<void(const String &)> &onLine) {
   if (syncPending && connected && txSubscribed) {
     syncPending = false;
     bleSendLine("@@SYNC");
+    otaSendInfo();
   }
   if (!rxMtx) return;
   for (;;) {

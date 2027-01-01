@@ -1,5 +1,5 @@
 // Tama3code: Codex-pet companion for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
-// Shows AI usage limits, chats, and PRs synced from GlassCode over BLE (or USB serial in dev).
+// Shows AI usage limits, chats, and PRs synced from trine over BLE (or USB serial in dev).
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
@@ -11,6 +11,7 @@
 #include "adpcm.h"
 #include "battery.h"
 #include "ble_link.h"
+#include "ble_ota.h"
 #include "glass_fx.h"
 #include "mic.h"
 #include "pin_config.h"
@@ -229,6 +230,10 @@ static void applyJson(const char *json, uint8_t src) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, json);
   if (err) return;
+  if (doc["ota"].is<const char *>()) {
+    otaHandleControl(doc.as<JsonObject>());
+    return;
+  }
   if (doc["detail"].is<JsonObject>()) applyDetail(doc["detail"]);
   if (!doc["providers"].is<JsonArray>() && !doc["voice"] && !doc["threads"].is<JsonArray>()) return;
   Data *dp = new Data;
@@ -503,7 +508,7 @@ static void drawHome(const Data &d) {
   bool charging = chargeAnimMs && now - chargeAnimMs < CHARGE_ANIM_MS;
   if (d.n == 0 && !charging) {
     drawDial(0, false);
-    pt(d.ok ? "no limits" : bleIsConnected() ? "syncing GlassCode" : "pair in GlassCode", CX, 40, 2, P_DIM);
+    pt(d.ok ? "no limits" : bleIsConnected() ? "syncing trine" : "pair in trine", CX, 40, 2, P_DIM);
     drawStatus(412);
     return;
   }
@@ -574,9 +579,9 @@ static void drawBars(const Data &d) {
 // Settings rows (touch targets share these rectangles).
 static const int SET_X = 83, SET_W = 300, SET_H = 34, SET_Y0 = 62, SET_PITCH = 40, SET_ROWS = 8;
 static String btStatusLine() {
-  if (bleIsSubscribed()) return String("GlassCode linked (MTU ") + String(bleMtu()) + ")";
-  if (bleIsConnected()) return "GlassCode connecting...";
-  return "waiting for GlassCode";
+  if (bleIsSubscribed()) return String("trine linked (MTU ") + String(bleMtu()) + ")";
+  if (bleIsConnected()) return "trine connecting...";
+  return "waiting for trine";
 }
 static void drawSettings() {
   pt("SETTINGS", CX, 34, 2, P_WHITE);
@@ -617,11 +622,11 @@ static void drawSetup() {
     char mtuBuf[32];
     snprintf(mtuBuf, sizeof mtuBuf, "MTU %u  RX %luB", (unsigned)bleMtu(), (unsigned long)bleRxBytes());
     pt(mtuBuf, CX, 232, 2, P_DIM);
-    pt("Synced with GlassCode", CX, 286, 2, P_DIM);
+    pt("Synced with trine", CX, 286, 2, P_DIM);
     pt("tap to return", CX, 388, 2, P_DIM);
     return;
   }
-  pt("Open GlassCode app", CX, 126, 2, P_WHITE);
+  pt("Open trine app", CX, 126, 2, P_WHITE);
   pt("Settings > Tama3code", CX, 156, 2, P_BLUE);
   pt("and tap this device:", CX, 186, 2, P_DIM);
   cv->fillRect(CX - 150, 224, 300, 48, P_TRACK);
@@ -1026,6 +1031,20 @@ static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
   p.voiceEnergy = 0.0f;
   p.refractStrength = 0;  // 0 = direct sharp interior (slides always apply full edge refraction)
 
+  if (otaIsActive()) {
+    OtaStatus ost = otaGetStatus();
+    if (ost.phase == OTA_REBOOTING) {
+      p.mood = GLASS_DONE;
+      p.gaugeFrac = 1.0f;
+    } else if (ost.phase == OTA_ERROR) {
+      p.mood = GLASS_ERROR;
+    } else {
+      p.mood = GLASS_PAIRING;
+      p.gaugeFrac = constrain((float)ost.percent / 100.0f, 0.0f, 1.0f);
+    }
+    return p;
+  }
+
   if (holdFrac >= 0.0f) {
     p.mood = GLASS_IDLE;
     p.gaugeFrac = holdFrac;
@@ -1264,7 +1283,7 @@ static void drawGlassHome(const Data &d) {
 
   // @ahm3dhub-inspired Liquid Glass Glowing Companion Face mode (tap center/pill to flip to numeric dial!)
   if (glassFaceMode) {
-    char topLbl[32] = "GLASSCODE";
+    char topLbl[32] = "TRINE";
     char pillTxt[28] = "";
     bool ok = linkFresh();
     bool btOnly = !ok && bleIsConnected();
@@ -1309,7 +1328,7 @@ static void drawGlassHome(const Data &d) {
     if (bleIsConnected()) {
       glassDrawIconMic(bg, CX, 178, 1.25f, G_WHITE);
       glassDrawTextCentered(bg, GLASS_FONT_TITLE, d.ok ? "Hold to talk" : "Syncing", CX, 248, G_WHITE);
-      glassDrawText(bg, GLASS_FONT_SMALL, "GlassCode connected", CX, 294, G_BLUE, 1);
+      glassDrawText(bg, GLASS_FONT_SMALL, "trine connected", CX, 294, G_BLUE, 1);
     } else {
       glassDrawIconBluetooth(bg, CX, 154, 52.0f, G_BLUE);
       glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Ready to", CX, 224, G_WHITE);
@@ -1680,6 +1699,62 @@ static void flushDiff() {
     y = y1;
   }
 }
+static void drawGlassOta() {
+  OtaStatus ost = otaGetStatus();
+  if (ost.phase == OTA_REBOOTING) {
+    glassDrawIconCheck(bg, CX, 176, 52.0f, G_MINT);
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Updated", CX, 248, G_WHITE);
+    glassDrawText(bg, GLASS_FONT_SMALL, "Rebooting...", CX, 298, G_MINT, 1);
+    return;
+  }
+  if (ost.phase == OTA_ERROR) {
+    glassDrawIconCancelX(bg, CX, 176, 42.0f, G_CORAL);
+    glassDrawTextCentered(bg, GLASS_FONT_TITLE, "Update failed", CX, 248, G_CORAL);
+    glassDrawText(bg, GLASS_FONT_SMALL, ost.errorMsg[0] ? ost.errorMsg : "Retry from trine", CX, 298, G_DIM, 1);
+    return;
+  }
+
+  glassDrawText(bg, GLASS_FONT_SMALL,
+                ost.phase == OTA_VERIFYING ? "VERIFYING" : "UPDATING", CX, 136, G_BLUE, 1);
+  char pc[12];
+  snprintf(pc, sizeof pc, "%u%%", (unsigned)ost.percent);
+  glassDrawTextCentered(bg, GLASS_FONT_HERO, pc, CX, CY - 10, G_WHITE);
+  glassDrawProgressPill(bg, 128, 286, 210, 10,
+                        constrain((float)ost.percent / 100.0f, 0.0f, 1.0f), G_PILL, G_BLUE, G_MINT);
+  char sub[48];
+  snprintf(sub, sizeof sub, "v%s · %lu/%lu KB",
+           ost.targetVersion[0] ? ost.targetVersion : "new",
+           (unsigned long)(ost.received / 1024u),
+           (unsigned long)((ost.total + 1023u) / 1024u));
+  glassDrawText(bg, GLASS_FONT_SMALL, sub, CX, 326, G_DIM, 1);
+}
+
+static void drawPixelOta() {
+  OtaStatus ost = otaGetStatus();
+  if (ost.phase == OTA_REBOOTING) {
+    drawDial(1.0f, true, P_GREEN);
+    pt("UPDATED", CX, CY - 24, 3, P_GREEN);
+    pt("rebooting...", CX, CY + 24, 2, P_DIM);
+    return;
+  }
+  if (ost.phase == OTA_ERROR) {
+    drawDial(1.0f, true, P_RED);
+    pt("OTA FAILED", CX, CY - 24, 3, P_RED);
+    pt(ost.errorMsg[0] ? ost.errorMsg : "retry", CX, CY + 24, 2, P_DIM);
+    return;
+  }
+  drawDial((float)ost.percent / 100.0f, true, P_BLUE);
+  pt(ost.phase == OTA_VERIFYING ? "VERIFYING" : "UPDATING", CX, 118, 2, P_BLUE);
+  char pc[12];
+  snprintf(pc, sizeof pc, "%u%%", (unsigned)ost.percent);
+  pt(pc, CX, CY - 16, 4, P_WHITE);
+  char sub[40];
+  snprintf(sub, sizeof sub, "%lu / %lu KB",
+           (unsigned long)(ost.received / 1024u),
+           (unsigned long)((ost.total + 1023u) / 1024u));
+  pt(sub, CX, 300, 2, P_DIM);
+}
+
 static void drawThreads(const Data &d);
 static void drawChatList(const Data &d);
 static void drawDetail();
@@ -1692,6 +1767,11 @@ static void renderLayer() {
   portEXIT_CRITICAL(&dataMux);
 
   cv->fillScreen(C_BLACK);
+  if (otaIsActive()) {
+    if (cfg.glassUi && glassIsReady()) drawGlassOta();
+    else drawPixelOta();
+    return;
+  }
   if (cfg.glassUi && glassIsReady()) {
     switch (screen) {
       case HOME: drawGlassHome(d); break;
@@ -2073,7 +2153,7 @@ static void startVoiceUpload() {
     finishBleVoiceStream(false);
     return;
   }
-  snprintf(vUpErr, sizeof vUpErr, bleIsSubscribed() ? "BLE audio not ready" : "not linked to GlassCode");
+  snprintf(vUpErr, sizeof vUpErr, bleIsSubscribed() ? "BLE audio not ready" : "not linked to trine");
   vUpFailed = true;
 }
 
@@ -2415,6 +2495,8 @@ void setup() {
   Serial.printf("glass: %s (theme=%s)\n", glassInit() ? "ok" : "FAILED", cfg.glassUi ? "Glass" : "Pixel");
   lastActiveMs = millis();
   bleInit();
+  otaMarkAppValid();
+  Serial.printf("fw: v%s hw=%s ota=%d slot=%s\n", TAMA_FW_VERSION, TAMA_HW_VARIANT, (int)otaIsSupported(), otaRunningSlot());
 }
 
 static void goHome() { screen = HOME; dirty = true; }
@@ -2751,12 +2833,36 @@ void loop() {
   static String line;
   uint32_t now = millis();
 
-  // BLE GATT feed from GlassCode (one JSON object or control line per '\n').
+  // BLE GATT feed from trine (one JSON object or control line per '\n').
   blePoll([](const String &msg) {
     if (msg.length() && msg[0] == '{') applyJson(msg.c_str(), 2);
     else if (msg == "@@PING") bleSendLine("@@PONG");
     else if (msg == "@@WAKE") wake();
+    else if (msg == "@@INFO") otaSendInfo();
   });
+
+  // Drain BLE OTA flash writes at high priority; pause touch/animations while flashing.
+  static bool prevOtaActive = false;
+  bool otaChanged = otaPoll();
+  bool otaNow = otaIsActive();
+  if (otaNow != prevOtaActive) {
+    prevOtaActive = otaNow;
+    forceFullFlush = true;
+    dirty = true;
+    if (otaNow) wake();
+  }
+  if (otaNow) {
+    lastActiveMs = now;
+    if (otaChanged) dirty = true;
+    if (dirty && (now - lastDrawMs >= 160 || otaGetStatus().phase != OTA_RECEIVING)) {
+      dirty = false;
+      lastDrawMs = now ? now : 1;
+      drawStatic();
+    }
+    delay(1);
+    return;
+  }
+
   static bool prevBleConn = false, prevBleSub = false;
   bool bleConn = bleIsConnected(), bleSub = bleIsSubscribed();
   if (bleConn != prevBleConn || bleSub != prevBleSub) {
@@ -2839,6 +2945,7 @@ void loop() {
         Serial.printf("face: mode=%d mood=%d\n", (int)glassFaceMode, eyeForceMood);
       }
       else if (line.startsWith("@@BLE")) Serial.printf("ble: name=%s conn=%d sub=%d audio=%d adv=%d mtu=%u rx=%lu tx=%lu peer=%s\n", bleDeviceName(), (int)bleIsConnected(), (int)bleIsSubscribed(), (int)bleIsAudioSubscribed(), (int)bleIsAdvertising(), (unsigned)bleMtu(), (unsigned long)bleRxBytes(), (unsigned long)bleTxBytes(), blePeerName());
+      else if (line.startsWith("@@INFO")) Serial.printf("@@INFO {\"fw\":\"%s\",\"hw\":\"%s\",\"ota\":%d,\"mtu\":%u,\"slot\":\"%s\"}\n", TAMA_FW_VERSION, TAMA_HW_VARIANT, otaIsSupported() ? 1 : 0, (unsigned)bleMtu(), otaRunningSlot());
       else if (line.startsWith("@@VCAP ")) {  // dev: "@@VCAP live|committed|partial" or "text|final|" or "sent||"
         String rest = line.substring(7);
         int p1 = rest.indexOf('|');
