@@ -31,7 +31,7 @@ struct GlassFrameParams {
   float gaugeFrac = -1.0f;        // <0 = full/organic ring; 0..1 = usage arc from 12 o'clock CW
   float waveAmp = 0.0f;           // 0..1 central liquid-glass plasma ribbon wave
   float voiceEnergy = 0.0f;       // 0..1 drives outer caustic ribbon undulation & braiding
-  uint8_t refractStrength = 255;  // 0..255 edge lens refraction intensity
+  uint8_t refractStrength = 0;    // 0 = direct sharp interior; >0 = convex edge RGB refraction
 };
 
 // Allocate and precompute radial polar + edge-refraction LUT in PSRAM (~1 MB).

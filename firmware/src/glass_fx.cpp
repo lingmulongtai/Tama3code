@@ -18,18 +18,29 @@ static constexpr float PI_F = 3.14159265358979323846f;
 // Wide glass bezel annulus so energetic caption ribbons can weave deeply inward (down to r=148).
 static constexpr int INNER_FLAT_R = 148;
 static constexpr int OUTER_RIM_R = 232;
+static constexpr int POLAR_ANGLES = 256;
+static constexpr int POLAR_RADII = 64;
+static constexpr float POLAR_R_MIN = 148.0f;
+static constexpr float POLAR_R_MAX = 224.0f;  // outerMask hits 0 at r=224 -> zero wasted bins!
+static constexpr float POLAR_R_SPAN = POLAR_R_MAX - POLAR_R_MIN;
 
-// Compact per-pixel polar & refraction entry for the outer glass annulus (16 bytes aligned).
+// Ultra-compact 4-byte per-pixel polar bilinear address (sequential PSRAM stream -> ~400 KB/frame).
+// Bit layout of `packed`:
+//   bits  0..1 : aFrac (0..3 -> 1,024 effective angular steps, zero stairstepping)
+//   bits  2..3 : rFrac (0..3 -> 256 effective radial steps = 0.30 px precision)
+//   bits  4..9 : rIdx  (0..62; 63 = outside r>=224 black bezel cutoff)
+//   bits 10..17: ang0  (0..255)
+//   bits 18..25: x_hi / unused; x stored in separate uint16_t? No, left/right spans are contiguous!
+//Wait: storing packed uint32_t directly per contiguous pixel gives 4 bytes/px with zero x field!
 struct LensPix {
-  uint16_t x;
-  uint16_t rQ4;     // radius * 16 (sub-pixel precision)
-  uint16_t angle12; // 0..4095 clockwise from 12 o'clock (high 8 bits = LUT idx, low 4 = lerp frac)
-  int8_t dxR, dyR;  // convex bezel refraction sample offset (Red)
-  int8_t dxG, dyG;  // (Green)
-  int8_t dxB, dyB;  // (Blue)
-  uint8_t outerMask;  // 0..255 smooth circular outer cutoff
-  uint8_t innerHaze;  // 0..255 smooth atmospheric glow falloff near inner bezel
-  uint16_t _pad;
+  uint32_t packed;
+};
+
+// Separate refraction offset table (6 bytes/px), only touched during edge-refracting page slides.
+struct RefractPix {
+  int8_t dxR, dyR;
+  int8_t dxG, dyG;
+  int8_t dxB, dyB;
 };
 
 struct RowLensInfo {
@@ -42,8 +53,24 @@ struct RowLensInfo {
 };
 
 static LensPix *lensPool = nullptr;
+static RefractPix *refractPool = nullptr;
 static RowLensInfo rowInfo[GLASS_H];
 static bool fxReady = false;
+
+// Internal-SRAM polar glow cache: 256 angles x 64 radii x 2 bytes = 32 KB (split in 2x16 KB blocks
+// so ESP32-S3 always allocates them in fast internal SRAM even with BLE active!).
+static uint16_t *polarGlowLo = nullptr;  // angles 0..127
+static uint16_t *polarGlowHi = nullptr;  // angles 128..255
+static uint8_t polarOuterMask[POLAR_RADII];
+static uint8_t polarInnerHaze[POLAR_RADII];
+static uint16_t polarRQ4[POLAR_RADII];
+static uint8_t polarAngActive[POLAR_ANGLES];  // non-zero if angle a or a+1 has any glow
+static uint8_t polarMinR[POLAR_ANGLES];       // minimum active radial bin for angle a..a+1
+static int curActiveInnerR = INNER_FLAT_R;
+
+static inline uint16_t *polarRowPtr(int ang) {
+  return (ang < 128) ? (polarGlowLo + ang * POLAR_RADII) : (polarGlowHi + (ang - 128) * POLAR_RADII);
+}
 
 // Fast integer Gaussian profile LUTs in internal SRAM (indexed by |delta r| in Q4 units, 0..511).
 static constexpr int PROFILE_LEN = 512;
@@ -76,11 +103,19 @@ struct RibbonLut {
   uint8_t sheetGain;
   uint8_t edgeGain;
   uint8_t bloomGain;
+  // Pre-multiplied (color * gain >> 8) per frame so the pixel loop skips 4 extra multiplies per ribbon!
+  uint8_t pCoreR, pCoreG, pCoreB;
+  uint8_t pSheetR, pSheetG, pSheetB;
+  uint8_t pOutR, pOutG, pOutB;
+  uint8_t pInR, pInG, pInB;
+  uint8_t pBlmR, pBlmG, pBlmB;
 };
 
 static constexpr int MAX_RIBBONS = 3;
 static RibbonLut ribbons[MAX_RIBBONS];
 static int numRibbons = 0;
+static uint8_t angRibbonMask[256];  // bit k set if ribbon k is non-zero at ang or ang+1
+static uint16_t frameMinRQ4 = INNER_FLAT_R * 16;
 static uint8_t frameHazeR = 0, frameHazeG = 0, frameHazeB = 0, frameHazeGain = 0;
 static GlassFrameParams curFrame;
 
@@ -132,7 +167,27 @@ static inline uint8_t lookupProf(const uint8_t *lut, int dq4) {
   return a < PROFILE_LEN ? lut[a] : 0;
 }
 
-static LensPix makeLensPix(int x, int y) {
+static inline uint16_t lerp565Q2(uint16_t c0, uint16_t c1, int t) {
+  if (t == 0 || c0 == c1) return c0;
+  uint32_t a = ((uint32_t)c0 | ((uint32_t)c0 << 16)) & 0x07E0F81Fu;
+  uint32_t b = ((uint32_t)c1 | ((uint32_t)c1 << 16)) & 0x07E0F81Fu;
+  uint32_t m = ((a * (uint32_t)(4 - t) + b * (uint32_t)t) >> 2) & 0x07E0F81Fu;
+  return (uint16_t)(m | (m >> 16));
+}
+
+static inline uint16_t add565Sat(uint16_t a, uint16_t b) {
+  if (a == 0) return b;
+  if (b == 0) return a;
+  uint32_t r = ((a >> 11) & 31u) + ((b >> 11) & 31u);
+  uint32_t g = ((a >> 5) & 63u) + ((b >> 5) & 63u);
+  uint32_t bl = (a & 31u) + (b & 31u);
+  if (r > 31u) r = 31u;
+  if (g > 63u) g = 63u;
+  if (bl > 31u) bl = 31u;
+  return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+static void makeLensAndRefractPix(int x, int y, LensPix &p, RefractPix &rp) {
   float fx = (float)(x - GLASS_CX) + 0.5f;
   float fy = (float)(y - GLASS_CY) + 0.5f;
   float r = sqrtf(fx * fx + fy * fy);
@@ -142,7 +197,25 @@ static LensPix makeLensPix(int x, int y) {
 
   float ang = atan2f(fx, -fy);
   if (ang < 0.0f) ang += 2.0f * PI_F;
-  uint16_t angle12 = (uint16_t)((int)lroundf(ang * (4096.0f / (2.0f * PI_F))) & 4095);
+  int ang10 = (int)lroundf(ang * (1024.0f / (2.0f * PI_F))) & 1023;
+  uint32_t ang0 = (uint32_t)(ang10 >> 2);
+  uint32_t aFrac = (uint32_t)(ang10 & 3);
+
+  uint32_t rIdx, rFrac;
+  if (r >= POLAR_R_MAX) {
+    rIdx = 63;  // sentinel: outside bezel cutoff (pure black)
+    rFrac = 0;
+  } else {
+    float rf = clampf((r - POLAR_R_MIN) * ((float)(POLAR_RADII - 2) / POLAR_R_SPAN), 0.0f, (float)(POLAR_RADII - 2));
+    int rQ2 = (int)lroundf(rf * 4.0f);
+    rIdx = (uint32_t)(rQ2 >> 2);
+    rFrac = (uint32_t)(rQ2 & 3);
+    if (rIdx >= 62) {
+      rIdx = 62;
+      rFrac = 0;
+    }
+  }
+  p.packed = (ang0 << 10) | (rIdx << 4) | (rFrac << 2) | aFrac;
 
   float u = clampf((r - 172.0f) / (float)(OUTER_RIM_R - 172.0f), 0.0f, 1.0f);
   float disp = 22.0f * powf(u, 2.3f);
@@ -152,36 +225,12 @@ static LensPix makeLensPix(int x, int y) {
     if (iv > 120) iv = 120;
     return (int8_t)iv;
   };
-
-  // Inset outer mask cleanly inside the 233 px bezel so the glass halo floats with a sleek black rim.
-  float mask = 1.0f;
-  if (r > 213.0f) {
-    mask = clampf((224.0f - r) / 11.0f, 0.0f, 1.0f);
-    mask = mask * mask * (3.0f - 2.0f * mask);  // smoothstep
-  }
-
-  // Soft inward atmospheric sapphire/emerald haze gradient (peaks at r=196, feathers smoothly down to 148).
-  float ih = 0.0f;
-  if (r >= (float)INNER_FLAT_R && r <= 220.0f) {
-    float tIn = clampf((r - (float)INNER_FLAT_R) / 48.0f, 0.0f, 1.0f);
-    float tOut = clampf((220.0f - r) / 24.0f, 0.0f, 1.0f);
-    ih = (tIn * tIn * (3.0f - 2.0f * tIn)) * (tOut * tOut * (3.0f - 2.0f * tOut));
-  }
-
-  LensPix p;
-  p.x = (uint16_t)x;
-  p.rQ4 = (uint16_t)lroundf(r * 16.0f);
-  p.angle12 = angle12;
-  p.dxR = toDelta(-nx * disp * 1.18f);
-  p.dyR = toDelta(-ny * disp * 1.18f);
-  p.dxG = toDelta(-nx * disp * 1.00f);
-  p.dyG = toDelta(-ny * disp * 1.00f);
-  p.dxB = toDelta(-nx * disp * 0.82f);
-  p.dyB = toDelta(-ny * disp * 0.82f);
-  p.outerMask = clamp8((int)lroundf(mask * 255.0f));
-  p.innerHaze = clamp8((int)lroundf(ih * 255.0f));
-  p._pad = 0;
-  return p;
+  rp.dxR = toDelta(-nx * disp * 1.18f);
+  rp.dyR = toDelta(-ny * disp * 1.18f);
+  rp.dxG = toDelta(-nx * disp * 1.00f);
+  rp.dyG = toDelta(-ny * disp * 1.00f);
+  rp.dxB = toDelta(-nx * disp * 0.82f);
+  rp.dyB = toDelta(-ny * disp * 0.82f);
 }
 
 bool glassInit() {
@@ -257,15 +306,46 @@ bool glassInit() {
   }
 
   lensPool = (LensPix *)glassAllocPsram((size_t)totalLens * sizeof(LensPix));
-  if (!lensPool) return false;
+  refractPool = (RefractPix *)glassAllocPsram((size_t)totalLens * sizeof(RefractPix));
+#ifdef ARDUINO
+  polarGlowLo = (uint16_t *)heap_caps_malloc(128 * POLAR_RADII * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  polarGlowHi = (uint16_t *)heap_caps_malloc(128 * POLAR_RADII * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!polarGlowLo) polarGlowLo = (uint16_t *)glassAllocPsram(128 * POLAR_RADII * sizeof(uint16_t));
+  if (!polarGlowHi) polarGlowHi = (uint16_t *)glassAllocPsram(128 * POLAR_RADII * sizeof(uint16_t));
+#else
+  polarGlowLo = (uint16_t *)malloc(128 * POLAR_RADII * sizeof(uint16_t));
+  polarGlowHi = (uint16_t *)malloc(128 * POLAR_RADII * sizeof(uint16_t));
+#endif
+  if (!lensPool || !refractPool || !polarGlowLo || !polarGlowHi) return false;
+
+  for (int ri = 0; ri < POLAR_RADII; ri++) {
+    float r = POLAR_R_MIN + ((float)ri * POLAR_R_SPAN) / (float)(POLAR_RADII - 2);
+    polarRQ4[ri] = (uint16_t)lroundf(r * 16.0f);
+    float mask = 1.0f;
+    if (r > 213.0f) {
+      mask = clampf((224.0f - r) / 11.0f, 0.0f, 1.0f);
+      mask = mask * mask * (3.0f - 2.0f * mask);
+    }
+    polarOuterMask[ri] = clamp8((int)lroundf(mask * 255.0f));
+    float ih = 0.0f;
+    if (r >= POLAR_R_MIN && r <= 220.0f) {
+      float tIn = clampf((r - POLAR_R_MIN) / 48.0f, 0.0f, 1.0f);
+      float tOut = clampf((220.0f - r) / 24.0f, 0.0f, 1.0f);
+      ih = (tIn * tIn * (3.0f - 2.0f * tIn)) * (tOut * tOut * (3.0f - 2.0f * tOut));
+    }
+    polarInnerHaze[ri] = clamp8((int)lroundf(ih * 255.0f));
+  }
+  polarOuterMask[POLAR_RADII - 1] = 0;
 
   for (int y = 0; y < GLASS_H; y++) {
     const RowLensInfo &ri = rowInfo[y];
     for (int i = 0; i < ri.leftCount; i++) {
-      lensPool[ri.leftOff + i] = makeLensPix(ri.glassX0 + i, y);
+      uint32_t idx = ri.leftOff + i;
+      makeLensAndRefractPix(ri.glassX0 + i, y, lensPool[idx], refractPool[idx]);
     }
     for (int i = 0; i < ri.rightCount; i++) {
-      lensPool[ri.rightOff + i] = makeLensPix(ri.flatX1 + i, y);
+      uint32_t idx = ri.rightOff + i;
+      makeLensAndRefractPix(ri.flatX1 + i, y, lensPool[idx], refractPool[idx]);
     }
   }
   fxReady = true;
@@ -281,9 +361,24 @@ void glassRowSpans(int y, int &glassX0, int &flatX0, int &flatX1, int &glassX1) 
   }
   const RowLensInfo &ri = rowInfo[y];
   glassX0 = ri.glassX0;
-  flatX0 = ri.flatX0;
-  flatX1 = ri.flatX1;
   glassX1 = ri.glassX1;
+  if (curActiveInnerR <= INNER_FLAT_R) {
+    flatX0 = ri.flatX0;
+    flatX1 = ri.flatX1;
+    return;
+  }
+  int dy = y - GLASS_CY;
+  int f2 = curActiveInnerR * curActiveInnerR - dy * dy;
+  if (f2 > 0) {
+    int fhalf = (int)sqrtf((float)f2);
+    flatX0 = GLASS_CX - fhalf;
+    flatX1 = GLASS_CX + fhalf;
+    if (flatX0 < glassX0) flatX0 = glassX0;
+    if (flatX1 > glassX1) flatX1 = glassX1;
+  } else {
+    flatX0 = glassX1;
+    flatX1 = glassX1;
+  }
 }
 
 void glassClear(uint16_t *fb) {
@@ -1172,6 +1267,122 @@ void glassBeginFrame(const GlassFrameParams &params) {
     }
   }
 
+  // Precompute per-ribbon gain-scaled colors and per-angle active bitmask once per frame.
+  memset(angRibbonMask, 0, sizeof(angRibbonMask));
+  frameMinRQ4 = (frameHazeGain > 0 || params.mood == GLASS_CAPTIONS || params.mood == GLASS_CANCEL)
+                    ? (uint16_t)(INNER_FLAT_R * 16)
+                    : (uint16_t)(164 * 16);
+  for (int k = 0; k < numRibbons; k++) {
+    RibbonLut &rb = ribbons[k];
+    rb.pCoreR = (uint8_t)((rb.coreR * rb.coreGain) >> 8);
+    rb.pCoreG = (uint8_t)((rb.coreG * rb.coreGain) >> 8);
+    rb.pCoreB = (uint8_t)((rb.coreB * rb.coreGain) >> 8);
+    rb.pSheetR = (uint8_t)((rb.sheetR * rb.sheetGain) >> 8);
+    rb.pSheetG = (uint8_t)((rb.sheetG * rb.sheetGain) >> 8);
+    rb.pSheetB = (uint8_t)((rb.sheetB * rb.sheetGain) >> 8);
+    rb.pOutR = (uint8_t)((rb.outerR * rb.edgeGain) >> 8);
+    rb.pOutG = (uint8_t)((rb.outerG * rb.edgeGain) >> 8);
+    rb.pOutB = (uint8_t)((rb.outerB * rb.edgeGain) >> 8);
+    rb.pInR = (uint8_t)((rb.innerR * rb.edgeGain) >> 8);
+    rb.pInG = (uint8_t)((rb.innerG * rb.edgeGain) >> 8);
+    rb.pInB = (uint8_t)((rb.innerB * rb.edgeGain) >> 8);
+    rb.pBlmR = (uint8_t)((rb.bloomR * rb.bloomGain) >> 8);
+    rb.pBlmG = (uint8_t)((rb.bloomG * rb.bloomGain) >> 8);
+    rb.pBlmB = (uint8_t)((rb.bloomB * rb.bloomGain) >> 8);
+
+    uint8_t bit = (uint8_t)(1u << k);
+    for (int a = 0; a < 256; a++) {
+      if (rb.intens[a] > 0) angRibbonMask[a] |= bit;
+    }
+  }
+
+  // Pre-evaluate the full 3-ribbon optical caustic field into the 32 KB internal-SRAM polar cache
+  // (256 angles x 64 radii = ~16K cells instead of 101K pixels -> ~10x faster on ESP32-S3!).
+  bool wideHalo = (frameHazeGain > 0 || params.mood == GLASS_CAPTIONS || params.mood == GLASS_CANCEL);
+  curActiveInnerR = wideHalo ? INNER_FLAT_R : 164;
+  if (polarGlowLo && polarGlowHi) {
+    uint8_t rowMinR[POLAR_ANGLES];
+    for (int a = 0; a < POLAR_ANGLES; a++) {
+      uint16_t *row = polarRowPtr(a);
+      uint8_t rMask = angRibbonMask[a];
+      if (!rMask && !frameHazeGain) {
+        memset(row, 0, POLAR_RADII * sizeof(uint16_t));
+        rowMinR[a] = POLAR_RADII;
+        continue;
+      }
+      int rStart = wideHalo ? 0 : 12;
+      if (rStart > 0) memset(row, 0, (size_t)rStart * sizeof(uint16_t));
+      uint8_t firstNonZero = POLAR_RADII;
+      for (int ri = rStart; ri < POLAR_RADII - 1; ri++) {
+        uint8_t om = polarOuterMask[ri];
+        if (!om) {
+          row[ri] = 0;
+          continue;
+        }
+        int rQ4 = (int)polarRQ4[ri];
+        int addR = 0, addG = 0, addB = 0;
+        if (frameHazeGain && polarInnerHaze[ri]) {
+          int hw = (polarInnerHaze[ri] * frameHazeGain) >> 8;
+          addR += (frameHazeR * hw) >> 8;
+          addG += (frameHazeG * hw) >> 8;
+          addB += (frameHazeB * hw) >> 8;
+        }
+        if (rMask) {
+          for (int k = 0; k < numRibbons; k++) {
+            if (!(rMask & (1u << k))) continue;
+            const RibbonLut &rb = ribbons[k];
+            int inten = rb.intens[a];
+            int hw = (int)rb.halfWQ4[a];
+            int d = rQ4 - (int)rb.rQ4[a];
+            int absD = d < 0 ? -d : d;
+            int bodyDist = absD > hw ? (absD - hw) : 0;
+            if (bodyDist >= PROFILE_LEN) continue;
+
+            int sW = (profSheet[bodyDist] * inten) >> 8;
+            int bW = (profBloom[bodyDist] * inten) >> 8;
+            int cW = (lookupProf(profRazor, d - (hw >> 1)) * inten) >> 8;
+            int oW = (lookupProf(profMedium, d - hw - rb.dispOutQ4) * inten) >> 8;
+            int iW = (lookupProf(profMedium, d + hw - rb.dispInQ4) * inten) >> 8;
+
+            addR += ((rb.pSheetR * sW + rb.pCoreR * cW + rb.pOutR * oW + rb.pInR * iW + rb.pBlmR * bW) >> 8);
+            addG += ((rb.pSheetG * sW + rb.pCoreG * cW + rb.pOutG * oW + rb.pInG * iW + rb.pBlmG * bW) >> 8);
+            addB += ((rb.pSheetB * sW + rb.pCoreB * cW + rb.pOutB * oW + rb.pInB * iW + rb.pBlmB * bW) >> 8);
+          }
+        }
+        if (om < 255) {
+          addR = (addR * om) >> 8;
+          addG = (addG * om) >> 8;
+          addB = (addB * om) >> 8;
+        }
+        if (addR > 0 || addG > 0 || addB > 0) {
+          int peak = addR > addG ? (addR > addB ? addR : addB) : (addG > addB ? addG : addB);
+          if (peak > 195) {
+            int idx = peak < TM_LEN ? peak : (TM_LEN - 1);
+            int sc = tmScaleQ8[idx];
+            int wl = tmWhiteLift[idx];
+            addR = ((addR * sc) >> 8) + wl;
+            addG = ((addG * sc) >> 8) + wl;
+            addB = ((addB * sc) >> 8) + wl;
+          }
+          uint16_t c = glassRgb565(clamp8(addR), clamp8(addG), clamp8(addB));
+          row[ri] = c;
+          if (c && firstNonZero == POLAR_RADII) firstNonZero = (uint8_t)ri;
+        } else {
+          row[ri] = 0;
+        }
+      }
+      row[POLAR_RADII - 1] = 0;
+      rowMinR[a] = firstNonZero;
+    }
+    for (int a = 0; a < POLAR_ANGLES; a++) {
+      uint8_t m0 = rowMinR[a];
+      uint8_t m1 = rowMinR[(a + 1) & 255];
+      uint8_t mn = m0 < m1 ? m0 : m1;
+      polarMinR[a] = mn > 0 ? (uint8_t)(mn - 1) : 0;
+      polarAngActive[a] = (uint8_t)(mn < POLAR_RADII);
+    }
+  }
+
   // Filled liquid-glass plasma ribbon wave (Reference 00:01-00:02 & quote 00:00, 00:10).
   waveActive = params.waveAmp > 0.015f;
   if (waveActive) {
@@ -1267,106 +1478,93 @@ static inline void applyWaveformPixel(int x, int y, uint8_t &r, uint8_t &g, uint
   b = clamp8(outB);
 }
 
-static inline uint16_t composeLensPixel(const LensPix &lp, int y, uint16_t cR, uint16_t cG, uint16_t cB) {
-  int outR = (int)((cR >> 8) & 0xF8);
-  int outG = (int)((cG >> 3) & 0xFC);
-  int outB = (int)((cB << 3) & 0xF8);
+static inline uint16_t samplePolarGlow565(uint32_t packed) {
+  int rIdx = (int)((packed >> 4) & 63u);
+  if (rIdx == 63) return 0;  // outside r>=224 outer bezel mask
+  int ang0 = (int)((packed >> 10) & 255u);
+  if (!polarAngActive[ang0] || rIdx < (int)polarMinR[ang0]) return 0;
 
-  if (lp.outerMask < 255) {
-    outR = (outR * lp.outerMask) >> 8;
-    outG = (outG * lp.outerMask) >> 8;
-    outB = (outB * lp.outerMask) >> 8;
+  int aFrac = (int)(packed & 3u);
+  int rFrac = (int)((packed >> 2) & 3u);
+
+  const uint16_t *row0 = polarRowPtr(ang0);
+  uint16_t g0 = lerp565Q2(row0[rIdx], row0[rIdx + 1], rFrac);
+  if (aFrac == 0) return g0;
+  const uint16_t *row1 = polarRowPtr((ang0 + 1) & 255);
+  uint16_t g1 = lerp565Q2(row1[rIdx], row1[rIdx + 1], rFrac);
+  return lerp565Q2(g0, g1, aFrac);
+}
+
+static inline uint16_t blend565Half(uint16_t a, uint16_t b) {
+  if (a == b) return a;
+  return (uint16_t)(((a & 0xF7DEu) >> 1) + ((b & 0xF7DEu) >> 1) + (a & b & 0x0821u));
+}
+
+// Render a contiguous glass span [baseX + s .. baseX + e) at 100% native 466x466 text/icon
+// resolution while interpolating the smooth optical glass glow horizontally by 2 pixels (2x faster!).
+static inline void renderFastSpan(const LensPix *lPtr, int baseX, int s, int e,
+                                  int x0, int y, const uint16_t *srcRow, uint16_t *dstRow,
+                                  bool rowHasWave) {
+  uint16_t gCurr = samplePolarGlow565(lPtr[s].packed);
+  int i = s;
+  for (; i + 1 < e; i += 2) {
+    uint16_t gNext = (i + 2 < e) ? samplePolarGlow565(lPtr[i + 2].packed) : samplePolarGlow565(lPtr[i + 1].packed);
+    uint16_t gMid = blend565Half(gCurr, gNext);
+
+    int sx0 = baseX + i;
+    uint16_t s0 = srcRow[sx0];
+    if (rowHasWave && waveEnv[sx0]) {
+      uint16_t base = add565Sat(s0, gCurr);
+      uint8_t wr, wg, wb;
+      unpack565(base, wr, wg, wb);
+      applyWaveformPixel(sx0, y, wr, wg, wb);
+      dstRow[sx0 - x0] = pack565Be(wr, wg, wb);
+    } else {
+      dstRow[sx0 - x0] = bswap16(s0 ? add565Sat(s0, gCurr) : gCurr);
+    }
+
+    int sx1 = sx0 + 1;
+    uint16_t s1 = srcRow[sx1];
+    if (rowHasWave && waveEnv[sx1]) {
+      uint16_t base = add565Sat(s1, gMid);
+      uint8_t wr, wg, wb;
+      unpack565(base, wr, wg, wb);
+      applyWaveformPixel(sx1, y, wr, wg, wb);
+      dstRow[sx1 - x0] = pack565Be(wr, wg, wb);
+    } else {
+      dstRow[sx1 - x0] = bswap16(s1 ? add565Sat(s1, gMid) : gMid);
+    }
+    gCurr = gNext;
   }
-
-  if (waveActive && abs(y - GLASS_CY) <= 78) {
-    uint8_t wr = clamp8(outR), wg = clamp8(outG), wb = clamp8(outB);
-    applyWaveformPixel(lp.x, y, wr, wg, wb);
-    outR = wr; outG = wg; outB = wb;
-  }
-
-  // 12-bit angular linear interpolation eliminates all stairstep moire on steep curves & gauge tips!
-  const uint8_t ang0 = (uint8_t)(lp.angle12 >> 4);
-  const uint8_t ang1 = (uint8_t)(ang0 + 1);
-  const int frac = (int)(lp.angle12 & 15);
-  const int rQ4 = (int)lp.rQ4;
-  int addR = 0, addG = 0, addB = 0;
-
-  if (frameHazeGain && lp.innerHaze) {
-    int hw = (lp.innerHaze * frameHazeGain) >> 8;
-    addR += (frameHazeR * hw) >> 8;
-    addG += (frameHazeG * hw) >> 8;
-    addB += (frameHazeB * hw) >> 8;
-  }
-
-  for (int k = 0; k < numRibbons; k++) {
-    const RibbonLut &rb = ribbons[k];
-    int i0 = rb.intens[ang0];
-    int i1 = rb.intens[ang1];
-    int inten = i0 + (((i1 - i0) * frac) >> 4);
-    if (!inten) continue;
-
-    int r0 = (int)rb.rQ4[ang0];
-    int r1 = (int)rb.rQ4[ang1];
-    int ribR = r0 + (((r1 - r0) * frac) >> 4);
-
-    int h0 = (int)rb.halfWQ4[ang0];
-    int h1 = (int)rb.halfWQ4[ang1];
-    int hw = h0 + (((h1 - h0) * frac) >> 4);
-
-    int d = rQ4 - ribR;
-
-    // Distance to the ribbon's silky body (0 inside [-hw, +hw], smooth Gaussian outside).
-    int absD = d < 0 ? -d : d;
-    int bodyDist = absD > hw ? (absD - hw) : 0;
-
-    // 1) Silky translucent glass sheet body
-    int pSheet = (lookupProf(profSheet, bodyDist) * rb.sheetGain) >> 8;
-
-    // 2) Razor caustic highlight along the ribbon's bright edge (+hw*0.5)
-    int dCore = d - (hw >> 1);
-    int pCore = (lookupProf(profRazor, dCore) * rb.coreGain) >> 8;
-
-    // 3) Vivid prismatic dispersion: warm amber on outward rim (+hw + dispOut), cobalt on inward rim (-hw + dispIn)
-    int pOut = (lookupProf(profMedium, d - hw - rb.dispOutQ4) * rb.edgeGain) >> 8;
-    int pIn  = (lookupProf(profMedium, d + hw - rb.dispInQ4) * rb.edgeGain) >> 8;
-
-    // 4) Deep optical glass scatter bloom
-    int pBlm = (lookupProf(profBloom, bodyDist) * rb.bloomGain) >> 8;
-
-    int sW = (pSheet * inten) >> 8;
-    int cW = (pCore * inten) >> 8;
-    int oW = (pOut * inten) >> 8;
-    int iW = (pIn * inten) >> 8;
-    int bW = (pBlm * inten) >> 8;
-
-    addR += ((rb.sheetR * sW + rb.coreR * cW + rb.outerR * oW + rb.innerR * iW + rb.bloomR * bW) >> 8);
-    addG += ((rb.sheetG * sW + rb.coreG * cW + rb.outerG * oW + rb.innerG * iW + rb.bloomG * bW) >> 8);
-    addB += ((rb.sheetB * sW + rb.coreB * cW + rb.outerB * oW + rb.innerB * iW + rb.bloomB * bW) >> 8);
-  }
-
-  if (lp.outerMask < 255) {
-    addR = (addR * lp.outerMask) >> 8;
-    addG = (addG * lp.outerMask) >> 8;
-    addB = (addB * lp.outerMask) >> 8;
-  }
-
-  // Zero-division SRAM LUT filmic tone map: crisp pearlescent highlights + rich chromatic midtones!
-  if (addR > 0 || addG > 0 || addB > 0) {
-    int peak = addR > addG ? (addR > addB ? addR : addB) : (addG > addB ? addG : addB);
-    if (peak > 195) {
-      int idx = peak < TM_LEN ? peak : (TM_LEN - 1);
-      int sc = tmScaleQ8[idx];
-      int wl = tmWhiteLift[idx];
-      addR = ((addR * sc) >> 8) + wl;
-      addG = ((addG * sc) >> 8) + wl;
-      addB = ((addB * sc) >> 8) + wl;
+  if (i < e) {
+    int sx = baseX + i;
+    uint16_t sc = srcRow[sx];
+    if (rowHasWave && waveEnv[sx]) {
+      uint16_t base = add565Sat(sc, gCurr);
+      uint8_t wr, wg, wb;
+      unpack565(base, wr, wg, wb);
+      applyWaveformPixel(sx, y, wr, wg, wb);
+      dstRow[sx - x0] = pack565Be(wr, wg, wb);
+    } else {
+      dstRow[sx - x0] = bswap16(sc ? add565Sat(sc, gCurr) : gCurr);
     }
   }
+}
 
-  outR += addR;
-  outG += addG;
-  outB += addB;
-  return pack565Be(clamp8(outR), clamp8(outG), clamp8(outB));
+static inline uint16_t composeLensRefract(uint32_t packed, int sx, int y,
+                                          uint16_t cR, uint16_t cG, uint16_t cB) {
+  int rIdx = (int)((packed >> 4) & 63u);
+  if (rIdx == 63) return 0;
+  uint16_t base = (uint16_t)((cR & 0xF800u) | (cG & 0x07E0u) | (cB & 0x001Fu));
+  uint16_t glow = samplePolarGlow565(packed);
+  if (waveActive && abs(y - GLASS_CY) <= 78 && waveEnv[sx] != 0) {
+    uint16_t combined = add565Sat(base, glow);
+    uint8_t wr, wg, wb;
+    unpack565(combined, wr, wg, wb);
+    applyWaveformPixel(sx, y, wr, wg, wb);
+    return pack565Be(wr, wg, wb);
+  }
+  return bswap16(add565Sat(base, glow));
 }
 
 void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16_t *outBe) {
@@ -1392,29 +1590,38 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
       if (start < w) memset(dstRow + start, 0, (size_t)(w - start) * 2);
     }
 
-    for (int i = 0; i < ri.leftCount; i++) {
-      const LensPix &lp = lensPool[ri.leftOff + i];
-      int sx = lp.x;
-      if (sx < x0 || sx >= x1) continue;
-      uint16_t cR, cG, cB;
-      if (refScale == 255) {
-        cR = sampleSingle(srcLe, sx + lp.dxR, y + lp.dyR);
-        cG = sampleSingle(srcLe, sx + lp.dxG, y + lp.dyG);
-        cB = sampleSingle(srcLe, sx + lp.dxB, y + lp.dyB);
-      } else if (refScale == 0) {
-        cR = cG = cB = srcRow[sx];
+    bool rowHasWave = waveActive && abs(y - GLASS_CY) <= 78;
+
+    // Left glass annulus span [ri.glassX0 .. ri.glassX0 + ri.leftCount)
+    int ls = x0 > ri.glassX0 ? (x0 - ri.glassX0) : 0;
+    int le = x1 < (ri.glassX0 + ri.leftCount) ? (x1 - ri.glassX0) : ri.leftCount;
+    if (ls < le) {
+      if (refScale == 0) {
+        renderFastSpan(lensPool + ri.leftOff, ri.glassX0, ls, le, x0, y, srcRow, dstRow, rowHasWave);
       } else {
-        cR = sampleSingle(srcLe, sx + ((lp.dxR * refScale) >> 8), y + ((lp.dyR * refScale) >> 8));
-        cG = sampleSingle(srcLe, sx + ((lp.dxG * refScale) >> 8), y + ((lp.dyG * refScale) >> 8));
-        cB = sampleSingle(srcLe, sx + ((lp.dxB * refScale) >> 8), y + ((lp.dyB * refScale) >> 8));
+        for (int i = ls; i < le; i++) {
+          uint32_t idx = ri.leftOff + i;
+          int sx = ri.glassX0 + i;
+          const RefractPix &rp = refractPool[idx];
+          uint16_t cR, cG, cB;
+          if (refScale == 255) {
+            cR = sampleSingle(srcLe, sx + rp.dxR, y + rp.dyR);
+            cG = sampleSingle(srcLe, sx + rp.dxG, y + rp.dyG);
+            cB = sampleSingle(srcLe, sx + rp.dxB, y + rp.dyB);
+          } else {
+            cR = sampleSingle(srcLe, sx + ((rp.dxR * refScale) >> 8), y + ((rp.dyR * refScale) >> 8));
+            cG = sampleSingle(srcLe, sx + ((rp.dxG * refScale) >> 8), y + ((rp.dyG * refScale) >> 8));
+            cB = sampleSingle(srcLe, sx + ((rp.dxB * refScale) >> 8), y + ((rp.dyB * refScale) >> 8));
+          }
+          dstRow[sx - x0] = composeLensRefract(lensPool[idx].packed, sx, y, cR, cG, cB);
+        }
       }
-      dstRow[sx - x0] = composeLensPixel(lp, y, cR, cG, cB);
     }
 
     int fx0 = ri.flatX0 > x0 ? ri.flatX0 : x0;
     int fx1 = ri.flatX1 < x1 ? ri.flatX1 : x1;
     if (fx1 > fx0) {
-      if (waveActive && abs(y - GLASS_CY) <= 78) {
+      if (rowHasWave) {
         for (int x = fx0; x < fx1; x++) {
           uint8_t cr, cg, cb;
           unpack565(srcRow[x], cr, cg, cb);
@@ -1428,23 +1635,30 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
       }
     }
 
-    for (int i = 0; i < ri.rightCount; i++) {
-      const LensPix &lp = lensPool[ri.rightOff + i];
-      int sx = lp.x;
-      if (sx < x0 || sx >= x1) continue;
-      uint16_t cR, cG, cB;
-      if (refScale == 255) {
-        cR = sampleSingle(srcLe, sx + lp.dxR, y + lp.dyR);
-        cG = sampleSingle(srcLe, sx + lp.dxG, y + lp.dyG);
-        cB = sampleSingle(srcLe, sx + lp.dxB, y + lp.dyB);
-      } else if (refScale == 0) {
-        cR = cG = cB = srcRow[sx];
+    // Right glass annulus span [ri.flatX1 .. ri.flatX1 + ri.rightCount)
+    int rs = x0 > ri.flatX1 ? (x0 - ri.flatX1) : 0;
+    int re = x1 < (ri.flatX1 + ri.rightCount) ? (x1 - ri.flatX1) : ri.rightCount;
+    if (rs < re) {
+      if (refScale == 0) {
+        renderFastSpan(lensPool + ri.rightOff, ri.flatX1, rs, re, x0, y, srcRow, dstRow, rowHasWave);
       } else {
-        cR = sampleSingle(srcLe, sx + ((lp.dxR * refScale) >> 8), y + ((lp.dyR * refScale) >> 8));
-        cG = sampleSingle(srcLe, sx + ((lp.dxG * refScale) >> 8), y + ((lp.dyG * refScale) >> 8));
-        cB = sampleSingle(srcLe, sx + ((lp.dxB * refScale) >> 8), y + ((lp.dyB * refScale) >> 8));
+        for (int i = rs; i < re; i++) {
+          uint32_t idx = ri.rightOff + i;
+          int sx = ri.flatX1 + i;
+          const RefractPix &rp = refractPool[idx];
+          uint16_t cR, cG, cB;
+          if (refScale == 255) {
+            cR = sampleSingle(srcLe, sx + rp.dxR, y + rp.dyR);
+            cG = sampleSingle(srcLe, sx + rp.dxG, y + rp.dyG);
+            cB = sampleSingle(srcLe, sx + rp.dxB, y + rp.dyB);
+          } else {
+            cR = sampleSingle(srcLe, sx + ((rp.dxR * refScale) >> 8), y + ((rp.dyR * refScale) >> 8));
+            cG = sampleSingle(srcLe, sx + ((rp.dxG * refScale) >> 8), y + ((rp.dyG * refScale) >> 8));
+            cB = sampleSingle(srcLe, sx + ((rp.dxB * refScale) >> 8), y + ((rp.dyB * refScale) >> 8));
+          }
+          dstRow[sx - x0] = composeLensRefract(lensPool[idx].packed, sx, y, cR, cG, cB);
+        }
       }
-      dstRow[sx - x0] = composeLensPixel(lp, y, cR, cG, cB);
     }
   }
 }
@@ -1471,14 +1685,16 @@ void glassRenderSlideBand(int y0, int h, int x0, int w, const uint16_t *srcA, co
       if (start < w) memset(dstRow + start, 0, (size_t)(w - start) * 2);
     }
 
-    for (int i = 0; i < ri.leftCount; i++) {
-      const LensPix &lp = lensPool[ri.leftOff + i];
-      int sx = lp.x;
-      if (sx < x0 || sx >= x1) continue;
-      uint16_t cR = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxR, y + lp.dyR);
-      uint16_t cG = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxG, y + lp.dyG);
-      uint16_t cB = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxB, y + lp.dyB);
-      dstRow[sx - x0] = composeLensPixel(lp, y, cR, cG, cB);
+    int ls = x0 > ri.glassX0 ? (x0 - ri.glassX0) : 0;
+    int le = x1 < (ri.glassX0 + ri.leftCount) ? (x1 - ri.glassX0) : ri.leftCount;
+    for (int i = ls; i < le; i++) {
+      uint32_t idx = ri.leftOff + i;
+      int sx = ri.glassX0 + i;
+      const RefractPix &rp = refractPool[idx];
+      uint16_t cR = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxR, y + rp.dyR);
+      uint16_t cG = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxG, y + rp.dyG);
+      uint16_t cB = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxB, y + rp.dyB);
+      dstRow[sx - x0] = composeLensRefract(lensPool[idx].packed, sx, y, cR, cG, cB);
     }
 
     int fx0 = ri.flatX0 > x0 ? ri.flatX0 : x0;
@@ -1487,14 +1703,16 @@ void glassRenderSlideBand(int y0, int h, int x0, int w, const uint16_t *srcA, co
       dstRow[x - x0] = bswap16(sampleSlide(srcA, srcB, axis, sign, px, x, y));
     }
 
-    for (int i = 0; i < ri.rightCount; i++) {
-      const LensPix &lp = lensPool[ri.rightOff + i];
-      int sx = lp.x;
-      if (sx < x0 || sx >= x1) continue;
-      uint16_t cR = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxR, y + lp.dyR);
-      uint16_t cG = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxG, y + lp.dyG);
-      uint16_t cB = sampleSlide(srcA, srcB, axis, sign, px, sx + lp.dxB, y + lp.dyB);
-      dstRow[sx - x0] = composeLensPixel(lp, y, cR, cG, cB);
+    int rs = x0 > ri.flatX1 ? (x0 - ri.flatX1) : 0;
+    int re = x1 < (ri.flatX1 + ri.rightCount) ? (x1 - ri.flatX1) : ri.rightCount;
+    for (int i = rs; i < re; i++) {
+      uint32_t idx = ri.rightOff + i;
+      int sx = ri.flatX1 + i;
+      const RefractPix &rp = refractPool[idx];
+      uint16_t cR = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxR, y + rp.dyR);
+      uint16_t cG = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxG, y + rp.dyG);
+      uint16_t cB = sampleSlide(srcA, srcB, axis, sign, px, sx + rp.dxB, y + rp.dyB);
+      dstRow[sx - x0] = composeLensRefract(lensPool[idx].packed, sx, y, cR, cG, cB);
     }
   }
 }

@@ -972,7 +972,7 @@ static GlassFrameParams glassParamsFor(const Data &d, uint32_t now) {
   p.gaugeFrac = -1.0f;
   p.waveAmp = 0.0f;
   p.voiceEnergy = 0.0f;
-  p.refractStrength = 255;
+  p.refractStrength = 0;  // 0 = direct sharp interior (slides always apply full edge refraction)
 
   if (holdFrac >= 0.0f) {
     p.mood = GLASS_IDLE;
@@ -1294,12 +1294,18 @@ static void pushGlassFull(const uint16_t *srcLe, const GlassFrameParams &p) {
 }
 
 // Fast partial DMA update: redraws only the outer glass bezel (top/bottom caps + left/right rims)
-// while static center content stays untouched in the CO5300 panel GRAM (~60 FPS).
+// using 16-row side strips inside the existing bandBuf so QSPI overhead is cut in half (~30-45 FPS).
 static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
   uint32_t t0 = micros();
   glassBeginFrame(p);
-  for (int y = 0; y < H; y += 8) {
-    int y1 = y + 8 < H ? y + 8 : H;
+  const int maxBandPixels = W * 8;  // bandBuf holds W * 8 uint16_t pixels
+  int y = 0;
+  while (y < H) {
+    // Check if the first row has a wide flat interior (allows taller 16-row left/right rim strips!)
+    int gx0_0, fx0_0, fx1_0, gx1_0;
+    glassRowSpans(y, gx0_0, fx0_0, fx1_0, gx1_0);
+    int step = (fx0_0 < fx1_0 - 32 && (fx0_0 - gx0_0) <= 140 && (gx1_0 - fx1_0) <= 140) ? 16 : 8;
+    int y1 = y + step < H ? y + step : H;
     int h = y1 - y;
     int minGx0 = W, maxGx1 = 0, maxFx0 = 0, minFx1 = W;
     bool hasFlat = true;
@@ -1315,8 +1321,18 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
         if (fx1 < minFx1) minFx1 = fx1;
       }
     }
-    if (minGx0 >= maxGx1) continue;
-    if (!hasFlat || maxFx0 >= minFx1 - 4) {
+    if (minGx0 >= maxGx1) { y = y1; continue; }
+    if (!hasFlat || maxFx0 >= minFx1 - 4 || ((maxFx0 - minGx0 + 4) * h > maxBandPixels) ||
+        ((maxGx1 - minFx1 + 4) * h > maxBandPixels)) {
+      // Top/bottom cap: clamp to 8 rows so full width fits in bandBuf
+      if (h > 8) { y1 = y + 8; h = 8; }
+      minGx0 = W; maxGx1 = 0;
+      for (int r = y; r < y1; r++) {
+        int gx0, fx0, fx1, gx1;
+        glassRowSpans(r, gx0, fx0, fx1, gx1);
+        if (gx0 < minGx0) minGx0 = gx0;
+        if (gx1 > maxGx1) maxGx1 = gx1;
+      }
       int x0 = minGx0 & ~1;
       int x1 = (maxGx1 + 1) & ~1;
       if (x1 > W) x1 = W;
@@ -1326,7 +1342,6 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
         gfx->draw16bitBeRGBBitmap(x0, y, bandBuf, w, h);
       }
     } else {
-      // Left rim strip
       int lx0 = minGx0 & ~1;
       int lx1 = (maxFx0 + 1) & ~1;
       int lw = lx1 - lx0;
@@ -1334,7 +1349,6 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
         glassRenderBand(y, h, lx0, lw, srcLe, bandBuf);
         gfx->draw16bitBeRGBBitmap(lx0, y, bandBuf, lw, h);
       }
-      // Right rim strip
       int rx0 = minFx1 & ~1;
       int rx1 = (maxGx1 + 1) & ~1;
       if (rx1 > W) rx1 = W;
@@ -1344,6 +1358,7 @@ static void pushGlassRimOnly(const uint16_t *srcLe, const GlassFrameParams &p) {
         gfx->draw16bitBeRGBBitmap(rx0, y, bandBuf, rw, h);
       }
     }
+    y = y1;
   }
   perfGlassUs = micros() - t0;
 }
@@ -1445,7 +1460,6 @@ static void drawStatic() {
     portENTER_CRITICAL(&dataMux);
     gd = data;
     portEXIT_CRITICAL(&dataMux);
-    if (pageA) memcpy(pageA, bg, W * H * 2);  // Glass slides read LE RGB565 directly from pageA/pageB
     pushGlassFull(bg, glassParamsFor(gd, millis()));
     perfFlushUs = micros() - t1;
     perfStaticUs = micros() - t0;
@@ -2088,7 +2102,7 @@ void setup() {
   battMon.begin(&pmu, pmuOk);
 
   Serial.printf("mic: %s\n", micBegin() ? "ok" : "FAILED");
-  if (!gfx->begin()) Serial.println("gfx begin failed");
+  if (!gfx->begin(80000000)) Serial.println("gfx begin failed");
   applyBrightness();
   cv = new Arduino_Canvas(W, H, gfx, 0, 0);
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
