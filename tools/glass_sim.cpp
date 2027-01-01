@@ -1,6 +1,5 @@
 // Host simulator for the Tama3code Liquid Glass renderer (macOS/Linux).
-// Renders the exact ESP32-S3 C++ renderer (firmware/src/glass_fx.cpp) to 466x466 PPM frames
-// and reports per-frame render time so we can inspect visual craft before flashing hardware.
+// Renders key scenes matching the 4K reference frames so we can inspect side-by-side fidelity.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -46,74 +45,97 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  std::vector<uint16_t> srcA((size_t)GLASS_W * GLASS_H, 0);
-  std::vector<uint16_t> srcB((size_t)GLASS_W * GLASS_H, 0);
+  std::vector<uint16_t> src((size_t)GLASS_W * GLASS_H, 0);
   std::vector<uint16_t> outBe((size_t)GLASS_W * GLASS_H, 0);
 
-  const uint16_t WHITE = glassRgb565(245, 248, 255);
+  const uint16_t WHITE = glassRgb565(246, 249, 255);
   const uint16_t DIM = glassRgb565(138, 150, 172);
-  const uint16_t MINT = glassRgb565(72, 238, 185);
-  const uint16_t BLUE = glassRgb565(92, 168, 255);
+  const uint16_t MINT = glassRgb565(56, 240, 184);
+  const uint16_t BLUE = glassRgb565(42, 136, 255);
+  const uint16_t RED = glassRgb565(255, 76, 62);
 
-  // 1) Home (Usage limit gauge + minimal typography)
-  glassClear(srcA.data());
-  glassDrawText(srcA.data(), GLASS_FONT_BODY, "Codex · 5h", GLASS_CX, 154, DIM, 1);
-  glassDrawTextCentered(srcA.data(), GLASS_FONT_HERO, "78%", GLASS_CX, GLASS_CY - 4, WHITE);
-  glassDrawText(srcA.data(), GLASS_FONT_BODY, "Resets in 2h 14m", GLASS_CX, 304, DIM, 1);
-  const char *meta = "BLE · 82%";
-  int metaW = glassMeasureText(GLASS_FONT_SMALL, meta);
-  glassDrawDot(srcA.data(), (float)(GLASS_CX - metaW / 2 - 10), 344.0f, 3.8f, MINT);
-  glassDrawText(srcA.data(), GLASS_FONT_SMALL, meta, GLASS_CX + 6, 349, DIM, 1);
-  for (int i = 0; i < 4; i++) {
-    glassDrawDot(srcA.data(), GLASS_CX - 18 + i * 12, 384, 3.0f, i == 0 ? WHITE : glassRgb565(64, 72, 88));
-  }
+  // 1) Central liquid-glass plasma waveform (Ref 00:02)
+  glassClear(src.data());
   auto t0 = std::chrono::high_resolution_clock::now();
-  GlassFrameParams homeP{GLASS_IDLE, 1.4f, 0.78f, 0.0f, 0.0f, 255};
-  renderFull(srcA.data(), outBe.data(), homeP);
+  renderFull(src.data(), outBe.data(), {GLASS_ACTIVE, 1.85f, -1.0f, 0.92f, 0.85f, 255});
   auto t1 = std::chrono::high_resolution_clock::now();
-  printf("home render: %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count());
-  writePpm(outDir + "/sim_home.ppm", outBe.data());
-
-  // 2) Voice / Active Aurora Waveform
-  glassClear(srcB.data());
-  GlassFrameParams waveP{GLASS_ACTIVE, 2.1f, -1.0f, 0.95f, 0.6f, 255};
-  renderFull(srcB.data(), outBe.data(), waveP);
+  printf("wave render: %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count());
   writePpm(outDir + "/sim_wave.ppm", outBe.data());
 
-  // 3) Bluetooth Ready to pair
-  glassClear(srcB.data());
-  glassDrawIconBluetooth(srcB.data(), GLASS_CX, 166, 46.0f, WHITE);
-  glassDrawTextCentered(srcB.data(), GLASS_FONT_TITLE, "Ready to", GLASS_CX, 232, WHITE);
-  glassDrawTextCentered(srcB.data(), GLASS_FONT_TITLE, "pair", GLASS_CX, 272, WHITE);
-  glassDrawText(srcB.data(), GLASS_FONT_SMALL, "Tama3code-A1B2", GLASS_CX, 332, BLUE, 1);
-  GlassFrameParams pairP{GLASS_PAIRING, 1.8f, -1.0f, 0.0f, 0.3f, 255};
-  renderFull(srcB.data(), outBe.data(), pairP);
-  writePpm(outDir + "/sim_pair.ppm", outBe.data());
+  // 2) Live Captions — Multi-line energetic braided caustic ring (Ref 00:05.2)
+  glassClear(src.data());
+  glassDrawLiveCaptions(src.data(), "Let's move the review to Thursday, and bring the", "new prototype.", GLASS_CY, 255);
+  renderFull(src.data(), outBe.data(), {GLASS_CAPTIONS, 2.35f, -1.0f, 0.0f, 0.95f, 255});
+  writePpm(outDir + "/sim_captions.ppm", outBe.data());
 
-  // 4) Done / Checkmark
-  glassClear(srcB.data());
-  glassDrawIconCheck(srcB.data(), GLASS_CX, GLASS_CY, 54.0f, MINT);
-  GlassFrameParams doneP{GLASS_DONE, 0.8f, -1.0f, 0.0f, 0.4f, 255};
-  renderFull(srcB.data(), outBe.data(), doneP);
+  // 3) Done — Hollow emerald neon checkmark + dual organic emerald ring (Ref 00:09.1)
+  glassClear(src.data());
+  glassDrawIconCheck(src.data(), GLASS_CX, GLASS_CY, 50.0f, MINT);
+  renderFull(src.data(), outBe.data(), {GLASS_DONE, 0.9f, -1.0f, 0.0f, 0.3f, 255});
   writePpm(outDir + "/sim_done.ppm", outBe.data());
 
-  // 5) Battery Screen (82%)
-  glassClear(srcB.data());
-  glassDrawIconBattery(srcB.data(), GLASS_CX, 178, 1.25f, 82, false, glassRgb565(185, 198, 220), WHITE);
-  glassDrawTextCentered(srcB.data(), GLASS_FONT_HERO, "82%", GLASS_CX, 252, WHITE);
-  glassDrawText(srcB.data(), GLASS_FONT_SMALL, "On battery", GLASS_CX, 316, DIM, 1);
-  GlassFrameParams batP{GLASS_IDLE, 3.2f, -1.0f, 0.0f, 0.0f, 255};
-  renderFull(srcB.data(), outBe.data(), batP);
+  // 4) Bluetooth — Sapphire icon + Ready to pair + asymmetric blue crescents (Ref 00:13.5)
+  glassClear(src.data());
+  glassDrawIconBluetooth(src.data(), GLASS_CX, 152, 54.0f, BLUE);
+  glassDrawTextCentered(src.data(), GLASS_FONT_TITLE, "Ready to", GLASS_CX, 224, WHITE);
+  glassDrawTextCentered(src.data(), GLASS_FONT_TITLE, "pair", GLASS_CX, 272, WHITE);
+  renderFull(src.data(), outBe.data(), {GLASS_PAIRING, 1.55f, -1.0f, 0.0f, 0.2f, 255});
+  writePpm(outDir + "/sim_pair.ppm", outBe.data());
+
+  // 5) Battery — Compact icon + 82% + asymmetric crystal crescents (Ref 00:18.2)
+  glassClear(src.data());
+  glassDrawIconBattery(src.data(), GLASS_CX, 188, 1.12f, 82, false, glassRgb565(225, 232, 245), WHITE);
+  glassDrawTextCentered(src.data(), GLASS_FONT_STAT, "82%", GLASS_CX, 248, WHITE);
+  renderFull(src.data(), outBe.data(), {GLASS_IDLE, 2.7f, -1.0f, 0.0f, 0.0f, 255});
   writePpm(outDir + "/sim_battery.ppm", outBe.data());
 
-  // 6) Mid-swipe transition (Home -> Battery) showing live edge lens refraction & chromatic aberration!
-  GlassFrameParams slideP{GLASS_IDLE, 2.0f, -1.0f, 0.0f, 0.2f, 255};
-  glassBeginFrame(slideP);
-  for (int y = 0; y < GLASS_H; y += 8) {
-    int h = y + 8 <= GLASS_H ? 8 : GLASS_H - y;
-    glassRenderSlideBand(y, h, 0, GLASS_W, srcA.data(), srcB.data(), 0, -1, 185, outBe.data() + y * GLASS_W);
+  // 6) Cancel Voice — Fiery crimson-orange caustic bottom sweep + red X (Ref quote 00:14)
+  glassClear(src.data());
+  glassDrawLiveCaptions(src.data(), "Actually, make it Friday morning", nullptr, GLASS_CY - 14, 92);
+  glassDrawIconCancelX(src.data(), GLASS_CX, 326, 36.0f, RED);
+  renderFull(src.data(), outBe.data(), {GLASS_CANCEL, 1.4f, -1.0f, 0.0f, 0.9f, 255});
+  writePpm(outDir + "/sim_cancel.ppm", outBe.data());
+
+  // 7) Ready-to-Send Voice Caption — Calm crystal ring + send arrow (Ref quote 00:18)
+  glassClear(src.data());
+  glassDrawLiveCaptions(src.data(), "Actually, make it Friday morning", nullptr, GLASS_CY - 18, 255);
+  glassDrawIconSendArrow(src.data(), GLASS_CX, 336, 34.0f, WHITE);
+  renderFull(src.data(), outBe.data(), {GLASS_IDLE, 0.85f, -1.0f, 0.0f, 0.0f, 255});
+  writePpm(outDir + "/sim_send.ppm", outBe.data());
+
+  // 8) Home Usage Limit (Tama3code main view)
+  glassClear(src.data());
+  glassDrawText(src.data(), GLASS_FONT_BODY, "Codex · 5h", GLASS_CX, 164, DIM, 1);
+  glassDrawTextCentered(src.data(), GLASS_FONT_HERO, "78%", GLASS_CX, GLASS_CY - 4, WHITE);
+  glassDrawText(src.data(), GLASS_FONT_SMALL, "Resets in 2h 14m", GLASS_CX, 294, DIM, 1);
+  const char *meta = "BLE · 82%";
+  int mw = glassMeasureText(GLASS_FONT_SMALL, meta);
+  glassDrawDot(src.data(), (float)(GLASS_CX - mw / 2 - 10), 332.0f, 3.6f, MINT);
+  glassDrawText(src.data(), GLASS_FONT_SMALL, meta, GLASS_CX + 6, 337, DIM, 1);
+  renderFull(src.data(), outBe.data(), {GLASS_IDLE, 1.2f, 0.78f, 0.0f, 0.0f, 255});
+  writePpm(outDir + "/sim_home.ppm", outBe.data());
+
+  // 9) Live caption progression animation strip (4 stages: speaking -> growing -> final -> sent)
+  const char *stagesC[4] = {
+      "Let's move",
+      "Let's move the review to",
+      "Let's move the review to Thursday, and bring the",
+      "Let's move the review to Thursday, and bring the new prototype.",
+  };
+  const char *stagesP[4] = {
+      "the review",
+      "Thursday,",
+      "new prototype.",
+      nullptr,
+  };
+  const float stageT[4] = {0.4f, 1.3f, 2.35f, 3.2f};
+  for (int i = 0; i < 4; i++) {
+    glassClear(src.data());
+    glassDrawLiveCaptions(src.data(), stagesC[i], stagesP[i], i == 3 ? GLASS_CY - 18 : GLASS_CY, 255);
+    if (i == 3) glassDrawIconSendArrow(src.data(), GLASS_CX, 356, 32.0f, WHITE);
+    renderFull(src.data(), outBe.data(), {i == 3 ? GLASS_IDLE : GLASS_CAPTIONS, stageT[i], -1.0f, 0.0f, 0.92f, 255});
+    writePpm(outDir + "/sim_stage_" + std::to_string(i) + ".ppm", outBe.data());
   }
-  writePpm(outDir + "/sim_slide.ppm", outBe.data());
 
   return 0;
 }

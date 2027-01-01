@@ -15,29 +15,29 @@ static void *glassAllocPsram(size_t bytes) { return malloc(bytes); }
 #endif
 
 static constexpr float PI_F = 3.14159265358979323846f;
-static constexpr int INNER_FLAT_R = 176;  // inside this radius: zero refraction, fast copy
+// Wide glass bezel annulus so energetic caption ribbons can weave deeply inward (down to r=148).
+static constexpr int INNER_FLAT_R = 148;
 static constexpr int OUTER_RIM_R = 232;
 
-// Per-pixel LUT entry for the glass lens annulus (r in [INNER_FLAT_R, OUTER_RIM_R]).
-// Compact 10-byte struct packed per-row so sequential memory reads stay cache-friendly.
+// Compact per-pixel polar & refraction entry for the outer glass annulus (16 bytes aligned).
 struct LensPix {
-  uint16_t x;       // screen x
-  int8_t dxR, dyR;  // refraction sample offset for Red channel
-  int8_t dxG, dyG;  // refraction sample offset for Green channel
-  int8_t dxB, dyB;  // refraction sample offset for Blue channel
-  uint8_t angle8;   // 0..255 clockwise from 12 o'clock
-  uint8_t rimHi;    // 0..255 crisp outer crystal specular line
-  uint8_t rimMid;   // 0..255 secondary inner glass bevel line
-  uint8_t glow;     // 0..255 soft colored edge bloom
-  uint8_t contentFade;  // 0..255 attenuation of refracted content near very outer edge
+  uint16_t x;
+  uint16_t rQ4;     // radius * 16 (sub-pixel precision)
+  uint16_t angle12; // 0..4095 clockwise from 12 o'clock (high 8 bits = LUT idx, low 4 = lerp frac)
+  int8_t dxR, dyR;  // convex bezel refraction sample offset (Red)
+  int8_t dxG, dyG;  // (Green)
+  int8_t dxB, dyB;  // (Blue)
+  uint8_t outerMask;  // 0..255 smooth circular outer cutoff
+  uint8_t innerHaze;  // 0..255 smooth atmospheric glow falloff near inner bezel
+  uint16_t _pad;
 };
 
 struct RowLensInfo {
-  int16_t glassX0, glassX1;  // full circular glass span [glassX0, glassX1)
-  int16_t flatX0, flatX1;    // inner flat span [flatX0, flatX1) (empty if flatX0 >= flatX1)
-  uint32_t leftOff;          // index into lensPool for [glassX0, flatX0)
+  int16_t glassX0, glassX1;
+  int16_t flatX0, flatX1;
+  uint32_t leftOff;
   uint16_t leftCount;
-  uint32_t rightOff;         // index into lensPool for [flatX1, glassX1)
+  uint32_t rightOff;
   uint16_t rightCount;
 };
 
@@ -45,20 +45,53 @@ static LensPix *lensPool = nullptr;
 static RowLensInfo rowInfo[GLASS_H];
 static bool fxReady = false;
 
-// Per-frame lighting LUT indexed by angle8 (0..255), computed once per frame in glassBeginFrame.
-static uint8_t rimHiR[256], rimHiG[256], rimHiB[256];
-static uint8_t rimMidR[256], rimMidG[256], rimMidB[256];
-static uint8_t glowR[256], glowG[256], glowB[256];
+// Fast integer Gaussian profile LUTs in internal SRAM (indexed by |delta r| in Q4 units, 0..511).
+static constexpr int PROFILE_LEN = 512;
+static uint8_t profRazor[PROFILE_LEN];   // ~1.4 px razor caustic highlight
+static uint8_t profMedium[PROFILE_LEN];  // ~3.5 px glossy chromatic edge
+static uint8_t profSheet[PROFILE_LEN];   // ~8.5 px thick silky glass sheet body
+static uint8_t profBloom[PROFILE_LEN];   // ~16.5 px deep optical glass scatter bloom
+
+// Zero-division filmic tone-map LUT in internal SRAM (indexed by HDR peak 0..1023).
+// Stores Q8 scale factor and incandescent white lift so the pixel loop uses zero divides!
+static constexpr int TM_LEN = 1024;
+static uint16_t tmScaleQ8[TM_LEN];
+static uint8_t tmWhiteLift[TM_LEN];
+
+// Each organic glass ribbon has a dynamically varying radius AND sheet thickness per angle,
+// producing silky wide glass sheets where thick, intense white-hot caustics where pinched/crossed,
+// vivid prismatic amber/cobalt edges, and clean dark voids where the crescent fades out.
+struct RibbonLut {
+  uint16_t rQ4[256];       // center radius in Q4 (radius * 16)
+  uint16_t halfWQ4[256];   // half-thickness of glass sheet in Q4 (0 = pure filament, >0 = filled sheet)
+  uint8_t intens[256];     // 0..255 angular crescent mask
+  int16_t dispOutQ4;       // radial dispersion for outward prism edge (+ = outward)
+  int16_t dispInQ4;        // radial dispersion for inward prism edge (- = inward)
+  uint8_t coreR, coreG, coreB;     // white-hot specular filament color
+  uint8_t sheetR, sheetG, sheetB;  // silky translucent glass sheet fill color
+  uint8_t outerR, outerG, outerB;  // outward chromatic edge (e.g. vivid amber/orange)
+  uint8_t innerR, innerG, innerB;  // inward chromatic edge (e.g. vivid cobalt/cyan)
+  uint8_t bloomR, bloomG, bloomB;  // wide atmospheric scatter glow
+  uint8_t coreGain;
+  uint8_t sheetGain;
+  uint8_t edgeGain;
+  uint8_t bloomGain;
+};
+
+static constexpr int MAX_RIBBONS = 3;
+static RibbonLut ribbons[MAX_RIBBONS];
+static int numRibbons = 0;
+static uint8_t frameHazeR = 0, frameHazeG = 0, frameHazeB = 0, frameHazeGain = 0;
 static GlassFrameParams curFrame;
 
-// Waveform per-column precomputed parameters (computed once per frame when waveAmp > 0.01).
-static float waveY0[GLASS_W], waveY1[GLASS_W], waveY2[GLASS_W];
-static uint8_t waveEnv[GLASS_W];  // 0..255 horizontal envelope
+// Filled liquid-glass plasma waveform (reference 00:01-00:02 & quote 00:00, 00:10).
+static float waveTopY[GLASS_W];
+static float waveBotY[GLASS_W];
+static uint8_t waveEnv[GLASS_W];
 static bool waveActive = false;
 
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
-
 static inline uint16_t bswap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
 
 static inline void unpack565(uint16_t c, uint8_t &r, uint8_t &g, uint8_t &b) {
@@ -72,7 +105,6 @@ static inline uint16_t pack565Be(uint8_t r, uint8_t g, uint8_t b) {
   return bswap16(le);
 }
 
-// Fast alpha blend of foreground RGB onto LE RGB565 destination pixel (alpha 0..255).
 static inline uint16_t blend565(uint16_t dst, uint8_t fr, uint8_t fg, uint8_t fb, uint8_t a) {
   if (a == 0) return dst;
   if (a == 255) return glassRgb565(fr, fg, fb);
@@ -85,6 +117,21 @@ static inline uint16_t blend565(uint16_t dst, uint8_t fr, uint8_t fg, uint8_t fb
   return glassRgb565(r, g, b);
 }
 
+static inline uint16_t addBlend565(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t ab, uint8_t a) {
+  if (a == 0) return dst;
+  uint8_t dr, dg, db;
+  unpack565(dst, dr, dg, db);
+  uint8_t r = clamp8((int)dr + ((ar * a) >> 8));
+  uint8_t g = clamp8((int)dg + ((ag * a) >> 8));
+  uint8_t b = clamp8((int)db + ((ab * a) >> 8));
+  return glassRgb565(r, g, b);
+}
+
+static inline uint8_t lookupProf(const uint8_t *lut, int dq4) {
+  int a = dq4 < 0 ? -dq4 : dq4;
+  return a < PROFILE_LEN ? lut[a] : 0;
+}
+
 static LensPix makeLensPix(int x, int y) {
   float fx = (float)(x - GLASS_CX) + 0.5f;
   float fy = (float)(y - GLASS_CY) + 0.5f;
@@ -93,66 +140,80 @@ static LensPix makeLensPix(int x, int y) {
   float nx = fx * invR;
   float ny = fy * invR;
 
-  // Angle clockwise from 12 o'clock (0..255).
   float ang = atan2f(fx, -fy);
   if (ang < 0.0f) ang += 2.0f * PI_F;
-  uint8_t angle8 = (uint8_t)((int)lroundf(ang * (256.0f / (2.0f * PI_F))) & 255);
+  uint16_t angle12 = (uint16_t)((int)lroundf(ang * (4096.0f / (2.0f * PI_F))) & 4095);
 
-  // Normalized position across the glass bezel [0..1].
-  float u = clampf((r - (float)INNER_FLAT_R) / (float)(OUTER_RIM_R - INNER_FLAT_R), 0.0f, 1.0f);
-  // Convex glass edge pulls content inward toward the rim with refined prismatic dispersion.
-  float disp = 22.0f * powf(u, 2.25f);
+  float u = clampf((r - 172.0f) / (float)(OUTER_RIM_R - 172.0f), 0.0f, 1.0f);
+  float disp = 22.0f * powf(u, 2.3f);
   auto toDelta = [](float v) -> int8_t {
     int iv = (int)lroundf(v);
     if (iv < -120) iv = -120;
     if (iv > 120) iv = 120;
     return (int8_t)iv;
   };
-  // Sampling closer to center (-nx, -ny) stretches & magnifies pixels into the curved glass rim.
-  int8_t dxR = toDelta(-nx * disp * 1.18f);
-  int8_t dyR = toDelta(-ny * disp * 1.18f);
-  int8_t dxG = toDelta(-nx * disp * 1.00f);
-  int8_t dyG = toDelta(-ny * disp * 1.00f);
-  int8_t dxB = toDelta(-nx * disp * 0.82f);
-  int8_t dyB = toDelta(-ny * disp * 0.82f);
 
-  // Three optical glass layers inset ~4 px from hardware bezel edge so the full ring stays visible:
-  // 1) Crisp outer specular rim (r ~ 220..226)
-  float dHi = (r - 223.0f) / 2.3f;
-  float hi = expf(-dHi * dHi);
-  // 2) Secondary bevel reflection slightly inward (r ~ 209..218)
-  float dMid = (r - 214.0f) / 4.4f;
-  float mid = expf(-dMid * dMid);
-  // 3) Soft colored glass bloom extending inward (r ~ 182..226)
-  float dGlow = (r - 217.0f) / 18.0f;
-  float gl = expf(-dGlow * dGlow);
-
-  // Clean outer fade so the glass ring finishes smoothly inside the 466 px circular bezel.
-  if (r > 227.0f) {
-    float cut = clampf((232.0f - r) / 5.0f, 0.0f, 1.0f);
-    hi *= cut;
-    mid *= cut;
-    gl *= cut;
+  // Inset outer mask cleanly inside the 233 px bezel so the glass halo floats with a sleek black rim.
+  float mask = 1.0f;
+  if (r > 213.0f) {
+    mask = clampf((224.0f - r) / 11.0f, 0.0f, 1.0f);
+    mask = mask * mask * (3.0f - 2.0f * mask);  // smoothstep
   }
 
-  // Smoothly fade refracted content right under the outermost rim.
-  float fade = 1.0f - clampf((r - 215.0f) / 11.0f, 0.0f, 1.0f);
+  // Soft inward atmospheric sapphire/emerald haze gradient (peaks at r=196, feathers smoothly down to 148).
+  float ih = 0.0f;
+  if (r >= (float)INNER_FLAT_R && r <= 220.0f) {
+    float tIn = clampf((r - (float)INNER_FLAT_R) / 48.0f, 0.0f, 1.0f);
+    float tOut = clampf((220.0f - r) / 24.0f, 0.0f, 1.0f);
+    ih = (tIn * tIn * (3.0f - 2.0f * tIn)) * (tOut * tOut * (3.0f - 2.0f * tOut));
+  }
 
   LensPix p;
   p.x = (uint16_t)x;
-  p.dxR = dxR; p.dyR = dyR;
-  p.dxG = dxG; p.dyG = dyG;
-  p.dxB = dxB; p.dyB = dyB;
-  p.angle8 = angle8;
-  p.rimHi = clamp8((int)lroundf(hi * 255.0f));
-  p.rimMid = clamp8((int)lroundf(mid * 255.0f));
-  p.glow = clamp8((int)lroundf(gl * 255.0f));
-  p.contentFade = clamp8((int)lroundf(fade * 255.0f));
+  p.rQ4 = (uint16_t)lroundf(r * 16.0f);
+  p.angle12 = angle12;
+  p.dxR = toDelta(-nx * disp * 1.18f);
+  p.dyR = toDelta(-ny * disp * 1.18f);
+  p.dxG = toDelta(-nx * disp * 1.00f);
+  p.dyG = toDelta(-ny * disp * 1.00f);
+  p.dxB = toDelta(-nx * disp * 0.82f);
+  p.dyB = toDelta(-ny * disp * 0.82f);
+  p.outerMask = clamp8((int)lroundf(mask * 255.0f));
+  p.innerHaze = clamp8((int)lroundf(ih * 255.0f));
+  p._pad = 0;
   return p;
 }
 
 bool glassInit() {
   if (fxReady) return true;
+
+  for (int i = 0; i < PROFILE_LEN; i++) {
+    float px = (float)i * (1.0f / 16.0f);
+    profRazor[i]  = clamp8((int)lroundf(expf(-(px * px) / (2.0f * 1.35f * 1.35f)) * 255.0f));
+    profMedium[i] = clamp8((int)lroundf(expf(-(px * px) / (2.0f * 4.2f * 4.2f)) * 255.0f));
+    profSheet[i]  = clamp8((int)lroundf(expf(-(px * px) / (2.0f * 10.5f * 10.5f)) * 255.0f));
+    profBloom[i]  = clamp8((int)lroundf(expf(-(px * px) / (2.0f * 20.0f * 20.0f)) * 255.0f));
+  }
+
+  for (int p = 0; p < TM_LEN; p++) {
+    if (p <= 195) {
+      tmScaleQ8[p] = 256;
+      tmWhiteLift[p] = 0;
+    } else {
+      // Shoulder starts at 195 so specular peaks stay crisp & luminous while preserving pure hue.
+      float ex = (float)(p - 195);
+      float mapped = 195.0f + (ex * 60.0f) / (ex + 100.0f);
+      tmScaleQ8[p] = (uint16_t)lroundf((mapped / (float)p) * 256.0f);
+      // Crossing caustic peaks (> 265) smoothly blossom into pure incandescent white.
+      if (p > 265) {
+        float wl = ((float)(p - 265) * 155.0f) / ((float)(p - 265) + 165.0f);
+        tmWhiteLift[p] = clamp8((int)lroundf(wl));
+      } else {
+        tmWhiteLift[p] = 0;
+      }
+    }
+  }
+
   const int R2 = GLASS_R * GLASS_R;
   const int F2 = INNER_FLAT_R * INNER_FLAT_R;
 
@@ -229,7 +290,7 @@ void glassClear(uint16_t *fb) {
   memset(fb, 0, (size_t)GLASS_W * GLASS_H * sizeof(uint16_t));
 }
 
-// ---------------------------------------------------------------- 4-bit AA fonts
+// ---------------------------------------------------------------- 4-bit AA fonts with subtle AMOLED halo
 static const GlassGlyph *findGlyph(const GlassFont &font, uint16_t cp) {
   int lo = 0, hi = (int)font.count - 1;
   while (lo <= hi) {
@@ -247,16 +308,39 @@ int glassMeasureText(const GlassFont &font, const char *s) {
   int w = 0;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
     uint16_t cp = *p;
-    // Map UTF-8 middle dot (0xC2 0xB7) to '.' or narrow separator
     if (cp == 0xC2 && p[1] == 0xB7) {
       p++;
-      cp = '.';
+      w += font.lineHeight / 3;
+      continue;
     }
     const GlassGlyph *g = findGlyph(font, cp);
     if (g) w += g->adv;
     else w += font.lineHeight / 3;
   }
   return w;
+}
+
+static void drawGlyphHalo(uint16_t *fb, const GlassGlyph *g, const uint8_t *src,
+                          int gx0, int gy0, uint8_t hr, uint8_t hg, uint8_t hb, uint8_t haloAlpha) {
+  // Subtle 2-px soft optical halation around bright AMOLED headline/caption glyphs.
+  int total = (int)g->w * (int)g->h;
+  static const int8_t OX[8] = {-1, 1, 0, 0, -2, 2, 0, 0};
+  static const int8_t OY[8] = {0, 0, -1, 1, 0, 0, -2, 2};
+  for (int idx = 0; idx < total; idx++) {
+    uint8_t byte = src[idx >> 1];
+    uint8_t cov4 = (idx & 1) ? (byte & 0x0F) : (byte >> 4);
+    if (cov4 < 6) continue;
+    int px = gx0 + (idx % g->w);
+    int py = gy0 + (idx / g->w);
+    uint8_t a1 = (uint8_t)((cov4 * haloAlpha) >> 6);
+    uint8_t a2 = (uint8_t)(a1 >> 1);
+    for (int k = 0; k < 8; k++) {
+      int nx = px + OX[k], ny = py + OY[k];
+      if ((unsigned)nx < (unsigned)GLASS_W && (unsigned)ny < (unsigned)GLASS_H) {
+        fb[ny * GLASS_W + nx] = addBlend565(fb[ny * GLASS_W + nx], hr, hg, hb, k < 4 ? a1 : a2);
+      }
+    }
+  }
 }
 
 void glassDrawText(uint16_t *fb, const GlassFont &font, const char *s, int x, int y,
@@ -267,16 +351,13 @@ void glassDrawText(uint16_t *fb, const GlassFont &font, const char *s, int x, in
 
   uint8_t fr, fg, fbC;
   unpack565(color, fr, fg, fbC);
+  bool addHalo = (font.lineHeight >= 34 && alpha >= 175 && fr > 175);
 
   int penX = x;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
     uint16_t cp = *p;
-    bool isDot = false;
     if (cp == 0xC2 && p[1] == 0xB7) {
       p++;
-      isDot = true;
-    }
-    if (isDot) {
       glassDrawDot(fb, (float)(penX + font.lineHeight / 6), (float)(y - font.ascent * 0.34f),
                    font.lineHeight * 0.085f, color, alpha);
       penX += font.lineHeight / 3;
@@ -291,6 +372,9 @@ void glassDrawText(uint16_t *fb, const GlassFont &font, const char *s, int x, in
       const uint8_t *src = font.data + g->offset;
       int gx0 = penX + g->xoff;
       int gy0 = y + g->yoff;
+      if (addHalo) {
+        drawGlyphHalo(fb, g, src, gx0, gy0, 148, 182, 255, (uint8_t)((alpha * 54) >> 8));
+      }
       int total = (int)g->w * (int)g->h;
       for (int idx = 0; idx < total; idx++) {
         uint8_t byte = src[idx >> 1];
@@ -313,7 +397,135 @@ void glassDrawTextCentered(uint16_t *fb, const GlassFont &font, const char *s, i
   glassDrawText(fb, font, s, cx, baseline, color, 1, alpha);
 }
 
-// ---------------------------------------------------------------- SDF AA vector helpers
+// ---------------------------------------------------------------- Live centered voice captions
+struct CapWord {
+  const char *ptr;
+  int len;
+  bool isPartial;
+};
+
+static int splitWords(const char *s, bool isPartial, CapWord *out, int cap) {
+  if (!s) return 0;
+  int n = 0;
+  while (*s && n < cap) {
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (!*s) break;
+    const char *start = s;
+    while (*s && *s != ' ' && *s != '\t' && *s != '\n') s++;
+    out[n++] = {start, (int)(s - start), isPartial};
+  }
+  return n;
+}
+
+static int measureWord(const GlassFont &font, const char *ptr, int len) {
+  char buf[64];
+  int n = len < 63 ? len : 63;
+  memcpy(buf, ptr, n);
+  buf[n] = 0;
+  return glassMeasureText(font, buf);
+}
+
+void glassDrawLiveCaptions(uint16_t *fb, const char *committed, const char *partial,
+                           int cy, uint8_t textAlpha) {
+  if (!fb || textAlpha == 0) return;
+  CapWord words[64];
+  int nw = splitWords(committed, false, words, 48);
+  nw += splitWords(partial, true, words + nw, 64 - nw);
+  if (nw == 0) return;
+
+  auto layoutLines = [&](const GlassFont &font, int maxW, int *lineStart, int *lineCount, int maxLines) -> int {
+    int sp = glassMeasureText(font, " ");
+    int nl = 0, i = 0;
+    while (i < nw && nl < maxLines) {
+      lineStart[nl] = i;
+      int w = 0, cnt = 0;
+      while (i < nw) {
+        int ww = measureWord(font, words[i].ptr, words[i].len);
+        int nextW = cnt ? (w + sp + ww) : ww;
+        if (cnt > 0 && nextW > maxW) break;
+        w = nextW;
+        cnt++;
+        i++;
+      }
+      lineCount[nl] = cnt;
+      nl++;
+    }
+    if (i < nw && nl == maxLines) {
+      int keepFrom = nw - 1;
+      int usedLines = 0;
+      while (keepFrom >= 0 && usedLines < maxLines) {
+        int w = 0, cnt = 0;
+        int j = keepFrom;
+        while (j >= 0) {
+          int ww = measureWord(font, words[j].ptr, words[j].len);
+          int nextW = cnt ? (w + sp + ww) : ww;
+          if (cnt > 0 && nextW > maxW) break;
+          w = nextW;
+          cnt++;
+          j--;
+        }
+        keepFrom = j;
+        usedLines++;
+      }
+      int startW = keepFrom + 1;
+      nl = 0;
+      i = startW;
+      while (i < nw && nl < maxLines) {
+        lineStart[nl] = i;
+        int w = 0, cnt = 0;
+        while (i < nw) {
+          int ww = measureWord(font, words[i].ptr, words[i].len);
+          int nextW = cnt ? (w + sp + ww) : ww;
+          if (cnt > 0 && nextW > maxW) break;
+          w = nextW;
+          cnt++;
+          i++;
+        }
+        lineCount[nl] = cnt;
+        nl++;
+      }
+    }
+    return nl;
+  };
+
+  int ls[6], lc[6];
+  const GlassFont *font = &GLASS_FONT_TITLE;
+  int nl = layoutLines(GLASS_FONT_TITLE, 290, ls, lc, 6);
+  if (nl > 2) {
+    font = &GLASS_FONT_CAPTION;
+    nl = layoutLines(GLASS_FONT_CAPTION, 304, ls, lc, 5);
+  }
+
+  int pitch = font->lineHeight - 6;
+  if (pitch < font->ascent + 2) pitch = font->ascent + 2;
+  int totalH = (nl - 1) * pitch + font->ascent;
+  int topBase = cy - totalH / 2 + font->ascent - 2;
+  int sp = glassMeasureText(*font, " ");
+  uint16_t colCommitted = glassRgb565(244, 248, 255);
+  uint16_t colPartial = glassRgb565(142, 156, 182);
+
+  for (int l = 0; l < nl; l++) {
+    int lineW = 0;
+    for (int k = 0; k < lc[l]; k++) {
+      if (k) lineW += sp;
+      lineW += measureWord(*font, words[ls[l] + k].ptr, words[ls[l] + k].len);
+    }
+    int penX = GLASS_CX - lineW / 2;
+    int baseY = topBase + l * pitch;
+    for (int k = 0; k < lc[l]; k++) {
+      const CapWord &cw = words[ls[l] + k];
+      char buf[64];
+      int n = cw.len < 63 ? cw.len : 63;
+      memcpy(buf, cw.ptr, n);
+      buf[n] = 0;
+      uint8_t a = cw.isPartial ? (uint8_t)((textAlpha * 145) >> 8) : textAlpha;
+      glassDrawText(fb, *font, buf, penX, baseY, cw.isPartial ? colPartial : colCommitted, 0, a);
+      penX += glassMeasureText(*font, buf) + sp;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- SDF AA vector icons & pills
 static float sdSegment(float px, float py, float ax, float ay, float bx, float by) {
   float pax = px - ax, pay = py - ay;
   float bax = bx - ax, bay = by - ay;
@@ -385,7 +597,6 @@ void glassDrawPill(uint16_t *fb, int x, int y, int w, int h, int radius,
       uint8_t fa = sdfAlpha(d, 255);
       if (fa) dst = blend565(dst, fr, fg, fbC, fa);
       if (borderAlpha > 0 && d > -2.0f && d < 1.2f) {
-        // Subtle 1.2 px glass rim along top/edge
         float bd = fabsf(d + 0.5f) - 0.55f;
         uint8_t ba = sdfAlpha(bd, borderAlpha);
         if (ba) dst = blend565(dst, br, bg, bb, ba);
@@ -434,20 +645,19 @@ void glassDrawIconBluetooth(uint16_t *fb, int cx, int cy, float size, uint16_t c
   uint8_t fr, fg, fbC;
   unpack565(color, fr, fg, fbC);
   float s = size * 0.5f;
-  float sw = size * 0.085f;
-  int pad = (int)ceilf(s + sw + 3.0f);
+  float sw = size * 0.082f;
+  int pad = (int)ceilf(s + sw + 12.0f);
   int x0 = cx - pad < 0 ? 0 : cx - pad;
   int y0 = cy - pad < 0 ? 0 : cy - pad;
   int x1 = cx + pad >= GLASS_W ? GLASS_W - 1 : cx + pad;
   int y1 = cy + pad >= GLASS_H ? GLASS_H - 1 : cy + pad;
 
-  // Classic crisp Bluetooth rune: spine + upper/lower triangles + crossing arms
-  float ax = 0.0f, ay = -s * 0.92f;
-  float bx = s * 0.56f, by = -s * 0.42f;
-  float cxp = -s * 0.52f, cyp = s * 0.44f;
-  float dx = -s * 0.52f, dy = -s * 0.44f;
-  float ex = s * 0.56f, ey = s * 0.42f;
-  float fx = 0.0f, fy = s * 0.92f;
+  float ax = 0.0f, ay = -s * 0.90f;
+  float bx = s * 0.54f, by = -s * 0.42f;
+  float cxp = -s * 0.50f, cyp = s * 0.42f;
+  float dx = -s * 0.50f, dy = -s * 0.42f;
+  float ex = s * 0.54f, ey = s * 0.42f;
+  float fx = 0.0f, fy = s * 0.90f;
 
   for (int py = y0; py <= y1; py++) {
     for (int px = x0; px <= x1; px++) {
@@ -462,7 +672,12 @@ void glassDrawIconBluetooth(uint16_t *fb, int cx, int cy, float size, uint16_t c
       if (d2 < d) d = d2;
       d2 = sdSegment(lx, ly, ex, ey, fx, fy);
       if (d2 < d) d = d2;
-      uint8_t a = sdfAlpha(d - sw, 255);
+      float edge = d - sw;
+      if (edge > 0.0f && edge < 10.0f) {
+        uint8_t ha = clamp8((int)(expf(-(edge * edge) / 18.0f) * 115.0f));
+        if (ha) fb[py * GLASS_W + px] = addBlend565(fb[py * GLASS_W + px], fr, fg, fbC, ha);
+      }
+      uint8_t a = sdfAlpha(edge, 255);
       if (a) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], fr, fg, fbC, a);
     }
   }
@@ -473,8 +688,9 @@ void glassDrawIconCheck(uint16_t *fb, int cx, int cy, float size, uint16_t color
   uint8_t fr, fg, fbC;
   unpack565(color, fr, fg, fbC);
   float s = size * 0.5f;
-  float sw = size * 0.105f;
-  int pad = (int)ceilf(s + sw + 3.0f);
+  float outerHalf = size * 0.135f;
+  float stroke = 2.2f;
+  int pad = (int)ceilf(s + outerHalf + 14.0f);
   int x0 = cx - pad < 0 ? 0 : cx - pad;
   int y0 = cy - pad < 0 ? 0 : cy - pad;
   int x1 = cx + pad >= GLASS_W ? GLASS_W - 1 : cx + pad;
@@ -490,7 +706,74 @@ void glassDrawIconCheck(uint16_t *fb, int cx, int cy, float size, uint16_t color
       float d = sdSegment(lx, ly, xA, yA, xB, yB);
       float d2 = sdSegment(lx, ly, xB, yB, xC, yC);
       if (d2 < d) d = d2;
+      float body = d - outerHalf;
+      float dRing = fabsf(body) - stroke * 0.5f;
+      if (dRing > 0.0f && dRing < 12.0f) {
+        uint8_t ga = clamp8((int)(expf(-(dRing * dRing) / 20.0f) * 125.0f));
+        if (ga) fb[py * GLASS_W + px] = addBlend565(fb[py * GLASS_W + px], fr, fg, fbC, ga);
+      }
+      if (body < 0.0f) {
+        fb[py * GLASS_W + px] = addBlend565(fb[py * GLASS_W + px], fr, fg, fbC, 22);
+      }
+      uint8_t a = sdfAlpha(dRing, 255);
+      if (a) {
+        uint8_t cr = clamp8((int)fr + 65), cg = clamp8((int)fg + 25), cb = clamp8((int)fbC + 40);
+        fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], cr, cg, cb, a);
+      }
+    }
+  }
+}
+
+void glassDrawIconSendArrow(uint16_t *fb, int cx, int cy, float size, uint16_t color) {
+  if (!fb) return;
+  uint8_t fr, fg, fbC;
+  unpack565(color, fr, fg, fbC);
+  float s = size * 0.5f;
+  float sw = size * 0.095f;
+  int pad = (int)ceilf(s + sw + 4.0f);
+  int x0 = cx - pad < 0 ? 0 : cx - pad;
+  int y0 = cy - pad < 0 ? 0 : cy - pad;
+  int x1 = cx + pad >= GLASS_W ? GLASS_W - 1 : cx + pad;
+  int y1 = cy + pad >= GLASS_H ? GLASS_H - 1 : cy + pad;
+  for (int py = y0; py <= y1; py++) {
+    for (int px = x0; px <= x1; px++) {
+      float lx = (float)px + 0.5f - (float)cx;
+      float ly = (float)py + 0.5f - (float)cy;
+      float d = sdSegment(lx, ly, 0.0f, -s * 0.72f, 0.0f, s * 0.76f);
+      float d2 = sdSegment(lx, ly, 0.0f, -s * 0.72f, -s * 0.54f, -s * 0.16f);
+      if (d2 < d) d = d2;
+      d2 = sdSegment(lx, ly, 0.0f, -s * 0.72f, s * 0.54f, -s * 0.16f);
+      if (d2 < d) d = d2;
       uint8_t a = sdfAlpha(d - sw, 255);
+      if (a) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], fr, fg, fbC, a);
+    }
+  }
+}
+
+void glassDrawIconCancelX(uint16_t *fb, int cx, int cy, float size, uint16_t color) {
+  if (!fb) return;
+  uint8_t fr, fg, fbC;
+  unpack565(color, fr, fg, fbC);
+  float s = size * 0.5f;
+  float sw = size * 0.115f;
+  int pad = (int)ceilf(s + sw + 10.0f);
+  int x0 = cx - pad < 0 ? 0 : cx - pad;
+  int y0 = cy - pad < 0 ? 0 : cy - pad;
+  int x1 = cx + pad >= GLASS_W ? GLASS_W - 1 : cx + pad;
+  int y1 = cy + pad >= GLASS_H ? GLASS_H - 1 : cy + pad;
+  for (int py = y0; py <= y1; py++) {
+    for (int px = x0; px <= x1; px++) {
+      float lx = (float)px + 0.5f - (float)cx;
+      float ly = (float)py + 0.5f - (float)cy;
+      float d = sdSegment(lx, ly, -s * 0.65f, -s * 0.65f, s * 0.65f, s * 0.65f);
+      float d2 = sdSegment(lx, ly, s * 0.65f, -s * 0.65f, -s * 0.65f, s * 0.65f);
+      if (d2 < d) d = d2;
+      float edge = d - sw;
+      if (edge > 0.0f && edge < 9.0f) {
+        uint8_t ga = clamp8((int)(expf(-(edge * edge) / 16.0f) * 125.0f));
+        if (ga) fb[py * GLASS_W + px] = addBlend565(fb[py * GLASS_W + px], fr, fg, fbC, ga);
+      }
+      uint8_t a = sdfAlpha(edge, 255);
       if (a) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], fr, fg, fbC, a);
     }
   }
@@ -500,11 +783,11 @@ void glassDrawIconMic(uint16_t *fb, int cx, int cy, float scale, uint16_t color)
   if (!fb) return;
   uint8_t fr, fg, fbC;
   unpack565(color, fr, fg, fbC);
-  float r = 7.5f * scale;
-  float capHalfH = 12.5f * scale;
-  float arcR = 13.5f * scale;
+  float r = 6.8f * scale;
+  float capHalfH = 11.5f * scale;
+  float arcR = 12.2f * scale;
   float sw = 2.1f * scale;
-  int pad = (int)ceilf(28.0f * scale);
+  int pad = (int)ceilf(26.0f * scale);
   int x0 = cx - pad < 0 ? 0 : cx - pad;
   int y0 = cy - pad < 0 ? 0 : cy - pad;
   int x1 = cx + pad >= GLASS_W ? GLASS_W - 1 : cx + pad;
@@ -514,21 +797,18 @@ void glassDrawIconMic(uint16_t *fb, int cx, int cy, float scale, uint16_t color)
     for (int px = x0; px <= x1; px++) {
       float lx = (float)px + 0.5f - (float)cx;
       float ly = (float)py + 0.5f - (float)cy;
-      // Capsule body
-      float d = sdRoundBox(lx, ly + 6.0f * scale, r, capHalfH, r);
-      // U-cradle arc below y = -2*scale
+      float d = sdRoundBox(lx, ly + 5.5f * scale, r, capHalfH, r);
       float dArc = 1e6f;
-      if (ly >= -2.0f * scale) {
-        dArc = fabsf(hypotf(lx, ly + 2.0f * scale) - arcR) - sw * 0.55f;
+      if (ly >= -1.5f * scale) {
+        dArc = fabsf(hypotf(lx, ly + 1.5f * scale) - arcR) - sw * 0.55f;
       } else {
-        float dL = hypotf(lx + arcR, ly + 2.0f * scale) - sw * 0.55f;
-        float dR = hypotf(lx - arcR, ly + 2.0f * scale) - sw * 0.55f;
+        float dL = hypotf(lx + arcR, ly + 1.5f * scale) - sw * 0.55f;
+        float dR = hypotf(lx - arcR, ly + 1.5f * scale) - sw * 0.55f;
         dArc = dL < dR ? dL : dR;
       }
       if (dArc < d) d = dArc;
-      // Stand stem & base
-      float dStem = sdSegment(lx, ly, 0.0f, 11.5f * scale, 0.0f, 19.5f * scale) - sw * 0.55f;
-      float dBase = sdSegment(lx, ly, -7.5f * scale, 19.5f * scale, 7.5f * scale, 19.5f * scale) - sw * 0.55f;
+      float dStem = sdSegment(lx, ly, 0.0f, 10.5f * scale, 0.0f, 18.0f * scale) - sw * 0.55f;
+      float dBase = sdSegment(lx, ly, -7.0f * scale, 18.0f * scale, 7.0f * scale, 18.0f * scale) - sw * 0.55f;
       if (dStem < d) d = dStem;
       if (dBase < d) d = dBase;
       uint8_t a = sdfAlpha(d, 255);
@@ -540,14 +820,14 @@ void glassDrawIconMic(uint16_t *fb, int cx, int cy, float scale, uint16_t color)
 void glassDrawIconBattery(uint16_t *fb, int cx, int cy, float scale, int pct, bool charging,
                           uint16_t shellColor, uint16_t fillColor) {
   if (!fb) return;
-  float bw = 26.0f * scale, bh = 14.0f * scale, br = 4.2f * scale;
-  float sw = 1.8f * scale;
+  float bw = 20.0f * scale, bh = 11.5f * scale, br = 4.6f * scale;
+  float sw = 2.1f * scale;
   uint8_t sr, sg, sb, fr, fg, fbC;
   unpack565(shellColor, sr, sg, sb);
   unpack565(fillColor, fr, fg, fbC);
 
-  int padX = (int)ceilf(bw + 8.0f * scale);
-  int padY = (int)ceilf(bh + 6.0f * scale);
+  int padX = (int)ceilf(bw + 10.0f * scale);
+  int padY = (int)ceilf(bh + 8.0f * scale);
   int x0 = cx - padX < 0 ? 0 : cx - padX;
   int y0 = cy - padY < 0 ? 0 : cy - padY;
   int x1 = cx + padX >= GLASS_W ? GLASS_W - 1 : cx + padX;
@@ -563,177 +843,364 @@ void glassDrawIconBattery(uint16_t *fb, int cx, int cy, float scale, int pct, bo
     for (int px = x0; px <= x1; px++) {
       float lx = (float)px + 0.5f - (float)cx;
       float ly = (float)py + 0.5f - (float)cy;
-      // Outer shell outline
       float dBox = sdRoundBox(lx + 1.5f * scale, ly, bw, bh, br);
       float dShell = fabsf(dBox + sw * 0.5f) - sw * 0.55f;
-      // Positive terminal nub on right
-      float dNub = sdRoundBox(lx - (bw + 0.6f * scale), ly, 2.2f * scale, 5.2f * scale, 1.6f * scale);
+      float dNub = sdRoundBox(lx - (bw + 0.9f * scale), ly, 2.0f * scale, 4.4f * scale, 1.6f * scale);
       float dOut = dShell < dNub ? dShell : dNub;
+      if (dOut > 0.0f && dOut < 6.0f) {
+        uint8_t ha = clamp8((int)(expf(-(dOut * dOut) / 9.0f) * 55.0f));
+        if (ha) fb[py * GLASS_W + px] = addBlend565(fb[py * GLASS_W + px], 170, 195, 255, ha);
+      }
       uint8_t sa = sdfAlpha(dOut, 255);
       if (sa) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], sr, sg, sb, sa);
 
-      // Inner level fill
       if (innerW > 2.0f) {
         float fcX = innerLeft + innerW * 0.5f - 1.5f * scale;
-        float dFill = sdRoundBox(lx - fcX, ly, innerW * 0.5f, innerH * 0.5f, 2.0f * scale);
+        float dFill = sdRoundBox(lx - fcX, ly, innerW * 0.5f, innerH * 0.5f, 2.2f * scale);
         uint8_t fa = sdfAlpha(dFill, 255);
         if (fa) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], fr, fg, fbC, fa);
       }
-      // Optional charging bolt overlay
       if (charging) {
-        float db = sdSegment(lx, ly, 2.5f * scale, -7.5f * scale, -3.5f * scale, 0.5f * scale);
-        float d2 = sdSegment(lx, ly, -3.5f * scale, 0.5f * scale, 3.0f * scale, 0.5f * scale);
+        float db = sdSegment(lx, ly, 2.2f * scale, -6.5f * scale, -3.0f * scale, 0.4f * scale);
+        float d2 = sdSegment(lx, ly, -3.0f * scale, 0.4f * scale, 2.6f * scale, 0.4f * scale);
         if (d2 < db) db = d2;
-        d2 = sdSegment(lx, ly, 3.0f * scale, 0.5f * scale, -2.5f * scale, 7.5f * scale);
+        d2 = sdSegment(lx, ly, 2.6f * scale, 0.4f * scale, -2.2f * scale, 6.5f * scale);
         if (d2 < db) db = d2;
-        uint8_t ba = sdfAlpha(db - 1.3f * scale, 255);
+        uint8_t ba = sdfAlpha(db - 1.2f * scale, 255);
         if (ba) fb[py * GLASS_W + px] = blend565(fb[py * GLASS_W + px], 255, 255, 255, ba);
       }
     }
   }
 }
 
-// ---------------------------------------------------------------- per-frame prism & waveform LUTs
+// ---------------------------------------------------------------- Silky Glass Sheet Ribbons
+static void fillSheetRibbon(RibbonLut &rb,
+                            float baseR, float amp1, float f1, float ph1,
+                            float amp2, float f2, float ph2,
+                            float baseHalfW, float wAmp, float wFreq, float wPh,
+                            float arcCenter, float arcPower, float arcMin,
+                            float arc2Center, float arc2Weight,
+                            float gaugeFrac, float gain) {
+  bool useGauge = gaugeFrac >= 0.0f;
+  float gFrac = clampf(gaugeFrac, 0.0f, 1.0f);
+  for (int i = 0; i < 256; i++) {
+    float ang = (float)i * (2.0f * PI_F / 256.0f);
+    float r = baseR + amp1 * sinf(f1 * ang + ph1) + amp2 * cosf(f2 * ang + ph2);
+    r = clampf(r, (float)INNER_FLAT_R + 6.0f, 223.5f);
+    rb.rQ4[i] = (uint16_t)lroundf(r * 16.0f);
+
+    float hw = baseHalfW + wAmp * (0.5f + 0.5f * sinf(wFreq * ang + wPh));
+    hw = clampf(hw, 0.0f, 20.0f);
+    rb.halfWQ4[i] = (uint16_t)lroundf(hw * 16.0f);
+
+    // Bold asymmetric crescent envelope: cleanly drops to deep black voids in shadowed arcs!
+    float c1 = 0.5f + 0.5f * cosf(ang - arcCenter);
+    float lobe1 = powf(c1, arcPower);
+    float c2 = 0.5f + 0.5f * cosf(ang - arc2Center);
+    float lobe2 = powf(c2, arcPower * 1.15f) * arc2Weight;
+    float inten = clampf(arcMin + (1.0f - arcMin) * (lobe1 + lobe2), 0.0f, 1.0f);
+    // Smooth threshold so shadowed regions truly sink into pure AMOLED black
+    if (arcMin <= 0.02f && inten < 0.08f) inten *= inten / 0.08f;
+
+    if (useGauge) {
+      float fp = (float)i / 256.0f;
+      if (gFrac < 0.995f) {
+        if (fp <= gFrac) {
+          float startCap = clampf(fp / 0.045f, 0.0f, 1.0f);
+          startCap = startCap * startCap * (3.0f - 2.0f * startCap);
+          float tipDist = fabsf(fp - gFrac) / 0.04f;
+          float tip = (tipDist < 1.0f && gFrac > 0.04f) ? (1.0f + 0.24f * (1.0f - tipDist * tipDist)) : 1.0f;
+          inten *= (0.14f + 0.86f * startCap) * tip;
+        } else {
+          float edge = clampf((fp - gFrac) / 0.055f, 0.0f, 1.0f);
+          edge = edge * edge * (3.0f - 2.0f * edge);
+          inten *= (1.0f - 0.88f * edge);
+        }
+      }
+    }
+    rb.intens[i] = clamp8((int)lroundf(inten * gain * 255.0f));
+  }
+}
+
 void glassBeginFrame(const GlassFrameParams &params) {
   curFrame = params;
   float t = params.timeSec;
-
-  // Mood base palettes: crisp rim color, secondary bevel, soft bloom, and warm prism accent.
-  float hiR = 225, hiG = 236, hiB = 255;
-  float midR = 110, midG = 152, midB = 225;
-  float glR = 45, glG = 95, glB = 185;
-  float accR = 255, accG = 165, accB = 95;   // subtle warm amber chromatic dispersion
-  float coolR = 110, coolG = 195, coolB = 255;
-  float glowStrength = 0.42f;
-  float rotSpeed = 0.45f;
+  float g = params.gaugeFrac;
+  float ve = clampf(params.voiceEnergy, 0.0f, 1.0f);
+  frameHazeR = frameHazeG = frameHazeB = frameHazeGain = 0;
 
   switch (params.mood) {
-    case GLASS_IDLE:
-      break;
-    case GLASS_ACTIVE:
-      hiR = 220; hiG = 242; hiB = 255;
-      midR = 72; midG = 165; midB = 255;
-      glR = 30; glG = 110; glB = 255;
-      accR = 255; accG = 155; accB = 80;
-      coolR = 80; coolG = 225; coolB = 255;
-      glowStrength = 0.72f + 0.25f * params.pulse;
-      rotSpeed = 1.25f;
-      break;
-    case GLASS_WAITING:
-      hiR = 255; hiG = 232; hiB = 195;
-      midR = 245; midG = 165; midB = 65;
-      glR = 220; glG = 120; glB = 28;
-      accR = 255; accG = 215; accB = 135;
-      coolR = 255; coolG = 140; coolB = 60;
-      glowStrength = 0.70f;
-      rotSpeed = 0.85f;
-      break;
-    case GLASS_DONE:
-      hiR = 210; hiG = 255; hiB = 242;
-      midR = 52; midG = 235; midB = 185;
-      glR = 20; glG = 195; glB = 150;
-      accR = 115; accG = 255; accB = 210;
-      coolR = 45; coolG = 225; coolB = 215;
-      glowStrength = 0.88f;
-      rotSpeed = 0.75f;
-      break;
-    case GLASS_PAIRING:
-      hiR = 215; hiG = 235; hiB = 255;
-      midR = 55; midG = 140; midB = 255;
-      glR = 22; glG = 85; glB = 255;
-      accR = 125; accG = 195; accB = 255;
-      coolR = 40; coolG = 120; coolB = 255;
-      glowStrength = 0.92f;
-      rotSpeed = 1.05f;
-      break;
-    case GLASS_ERROR:
-      hiR = 255; hiG = 210; hiB = 205;
-      midR = 240; midG = 85; midB = 78;
-      glR = 215; glG = 42; glB = 48;
-      accR = 255; accG = 130; accB = 90;
-      coolR = 235; coolG = 60; coolB = 90;
-      glowStrength = 0.75f;
-      rotSpeed = 1.1f;
-      break;
-  }
+    case GLASS_IDLE: {
+      // Reference 00:18.2 (Battery 82%) & q_send:
+      // Sleek inset pearlescent white-hot crystal crescents on right/lower-left, vivid sapphire
+      // blue along top, warm amber-gold edge along bottom-right, and deep black void at top-left.
+      numRibbons = 2;
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 34; r0.dispInQ4 = -36;
+      r0.coreR = 255; r0.coreG = 255; r0.coreB = 255;
+      r0.sheetR = 44; r0.sheetG = 104; r0.sheetB = 225;
+      r0.outerR = 255; r0.outerG = 136; r0.outerB = 34;
+      r0.innerR = 28; r0.innerG = 120; r0.innerB = 255;
+      r0.bloomR = 20; r0.bloomG = 66; r0.bloomB = 188;
+      r0.coreGain = 255; r0.sheetGain = 48; r0.edgeGain = 158; r0.bloomGain = 62;
+      fillSheetRibbon(r0, 200.5f, 3.4f, 2.0f, t * 0.42f + 0.5f, 1.4f, 3.0f, -t * 0.28f,
+                      0.8f, 1.8f, 2.0f, t * 0.45f + 1.0f,
+                      t * 0.32f + 2.55f, 2.4f, 0.00f, t * 0.32f + 5.75f, 0.64f, g, 1.0f);
 
-  float breathe = 0.88f + 0.12f * sinf(t * 2.2f);
-  float phaseA = t * rotSpeed;
-  float phaseB = -t * (rotSpeed * 0.68f) + 2.3f;
-  bool useGauge = params.gaugeFrac >= 0.0f;
-  float gFrac = clampf(params.gaugeFrac, 0.0f, 1.0f);
-
-  for (int i = 0; i < 256; i++) {
-    float ang = (float)i * (2.0f * PI_F / 256.0f);
-    // Two soft rotating specular lobes (cool blue-white + opposite warm prism tint)
-    float s1 = 0.5f + 0.5f * cosf(ang - phaseA);
-    float s2 = 0.5f + 0.5f * cosf(ang - phaseB);
-    float specCool = s1 * s1 * s1;
-    float specWarm = s2 * s2 * s2 * s2;
-
-    float arcGain = 1.0f;
-    float tipBoost = 0.0f;
-    if (useGauge) {
-      float fracPos = (float)i / 256.0f;
-      if (gFrac >= 0.995f) {
-        arcGain = 1.0f;
-      } else if (fracPos <= gFrac) {
-        // Soft start cap near 12 o'clock so there is no harsh step at 0 deg.
-        float startCap = clampf(fracPos / 0.015f, 0.0f, 1.0f);
-        arcGain = 0.24f + 0.76f * startCap;
-        // Bright prism tip at the leading edge of the usage arc.
-        float distTip = fabsf(fracPos - gFrac);
-        if (distTip < 0.032f && gFrac > 0.02f) tipBoost = (1.0f - distTip / 0.032f) * 0.65f;
-      } else {
-        // Unfilled portion stays a refined dark crystal bezel.
-        float edge = clampf((fracPos - gFrac) / 0.028f, 0.0f, 1.0f);
-        arcGain = 1.0f - 0.76f * edge;
-      }
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = -26; r1.dispInQ4 = 30;
+      r1.coreR = 225; r1.coreG = 238; r1.coreB = 255;
+      r1.sheetR = 30; r1.sheetG = 86; r1.sheetB = 215;
+      r1.outerR = 255; r1.outerG = 148; r1.outerB = 42;
+      r1.innerR = 32; r1.innerG = 132; r1.innerB = 255;
+      r1.bloomR = 22; r1.bloomG = 62; r1.bloomB = 168;
+      r1.coreGain = 168; r1.sheetGain = 42; r1.edgeGain = 132; r1.bloomGain = 48;
+      fillSheetRibbon(r1, 195.0f, 4.4f, 2.0f, -t * 0.38f + 1.8f, 1.6f, 3.0f, t * 0.26f,
+                      0.9f, 2.0f, 2.0f, -t * 0.40f + 2.4f,
+                      t * 0.32f + 0.45f, 3.0f, 0.00f, t * 0.32f + 3.65f, 0.56f, g, 0.88f);
+      break;
     }
 
-    float g = breathe * arcGain;
-    float rH = (hiR * (0.58f + 0.42f * specCool) + accR * (0.28f * specWarm) + 255.0f * tipBoost) * g;
-    float gH = (hiG * (0.58f + 0.42f * specCool) + accG * (0.24f * specWarm) + 255.0f * tipBoost) * g;
-    float bH = (hiB * (0.62f + 0.38f * specCool) + accB * (0.18f * specWarm) + 255.0f * tipBoost) * g;
+    case GLASS_ACTIVE: {
+      // Reference 00:01-00:02 (Listening with central plasma wave):
+      // Very subtle, razor-clean inset white-sapphire crescent arcs on left/top framing the central wave,
+      // with deep pure-black voids on the right so the central plasma wave owns the focal point.
+      numRibbons = 2;
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 28; r0.dispInQ4 = -34;
+      r0.coreR = 250; r0.coreG = 253; r0.coreB = 255;
+      r0.sheetR = 34; r0.sheetG = 92; r0.sheetB = 224;
+      r0.outerR = 255; r0.outerG = 132; r0.outerB = 34;
+      r0.innerR = 22; r0.innerG = 112; r0.innerB = 255;
+      r0.bloomR = 16; r0.bloomG = 62; r0.bloomB = 195;
+      r0.coreGain = 228; r0.sheetGain = 40; r0.edgeGain = 135; r0.bloomGain = 56;
+      float amp = 2.6f + 3.2f * ve;
+      fillSheetRibbon(r0, 200.0f, amp, 2.0f, t * 1.0f, amp * 0.32f, 3.0f, -t * 0.7f,
+                      0.5f, 1.2f, 2.0f, t * 0.8f,
+                      t * 0.55f + 4.35f, 3.8f, 0.00f, t * 0.55f + 0.15f, 0.34f, -1.0f, 0.90f);
 
-    float rM = (midR * (0.55f + 0.45f * specCool) + accR * (0.36f * specWarm)) * g;
-    float gM = (midG * (0.55f + 0.45f * specCool) + accG * (0.30f * specWarm)) * g;
-    float bM = (midB * (0.60f + 0.40f * specCool) + coolB * (0.25f * specCool)) * g;
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = 20; r1.dispInQ4 = -26;
+      r1.coreR = 148; r1.coreG = 200; r1.coreB = 255;
+      r1.sheetR = 20; r1.sheetG = 72; r1.sheetB = 212;
+      r1.outerR = 255; r1.outerG = 144; r1.outerB = 42;
+      r1.innerR = 16; r1.innerG = 94; r1.innerB = 255;
+      r1.bloomR = 10; r1.bloomG = 48; r1.bloomB = 182;
+      r1.coreGain = 112; r1.sheetGain = 30; r1.edgeGain = 98; r1.bloomGain = 38;
+      fillSheetRibbon(r1, 193.5f, amp * 1.1f, 2.0f, -t * 0.88f + 2.2f, amp * 0.32f, 3.0f, t * 0.65f,
+                      0.7f, 1.4f, 2.0f, -t * 0.70f + 1.3f,
+                      t * 0.55f + 4.10f, 4.1f, 0.00f, t * 0.55f + 0.05f, 0.28f, -1.0f, 0.74f);
+      break;
+    }
 
-    float gs = glowStrength * g * (0.75f + 0.35f * specCool + 0.25f * specWarm);
-    float rG = (glR * 0.75f + accR * 0.32f * specWarm + coolR * 0.20f * specCool) * gs;
-    float gG = (glG * 0.75f + accG * 0.26f * specWarm + coolG * 0.20f * specCool) * gs;
-    float bG = (glB * 0.85f + accB * 0.14f * specWarm + coolB * 0.25f * specCool) * gs;
+    case GLASS_CAPTIONS: {
+      // Reference 00:05.2 & 00:06.8 (Live streaming captions):
+      // Complementary sapphire & warm-amber silky glass folds with deep dark-indigo troughs between
+      // ribbons so white-hot crests, electric sapphire haze, and pure amber caustics stay crisp
+      // and never bleach into uniform white/pink donuts.
+      numRibbons = 3;
+      float e = 0.78f + 0.22f * ve;
+      frameHazeR = 20; frameHazeG = 66; frameHazeB = 192; frameHazeGain = 48;
 
-    rimHiR[i] = clamp8((int)rH);
-    rimHiG[i] = clamp8((int)gH);
-    rimHiB[i] = clamp8((int)bH);
-    rimMidR[i] = clamp8((int)rM);
-    rimMidG[i] = clamp8((int)gM);
-    rimMidB[i] = clamp8((int)bM);
-    glowR[i] = clamp8((int)rG);
-    glowG[i] = clamp8((int)gG);
-    glowB[i] = clamp8((int)bG);
+      // Primary lush sapphire + pearlescent crystal fold (peaks top-left & bottom-left, dips to let amber shine)
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 48; r0.dispInQ4 = -54;
+      r0.coreR = 248; r0.coreG = 252; r0.coreB = 255;
+      r0.sheetR = 22; r0.sheetG = 86; r0.sheetB = 232;
+      r0.outerR = 255; r0.outerG = 124; r0.outerB = 18;
+      r0.innerR = 18; r0.innerG = 118; r0.innerB = 255;
+      r0.bloomR = 16; r0.bloomG = 68; r0.bloomB = 220;
+      r0.coreGain = 215; r0.sheetGain = 84; r0.edgeGain = 152; r0.bloomGain = 96;
+      fillSheetRibbon(r0, 193.0f, 11.0f * e, 2.0f, t * 1.05f + 0.6f, 4.2f * e, 3.0f, -t * 0.75f,
+                      3.2f, 5.8f * e, 2.0f, t * 0.80f + 1.1f,
+                      t * 0.60f + 3.55f, 1.95f, 0.04f, t * 0.60f + 0.25f, 0.82f, -1.0f, 1.0f);
+
+      // Complementary warm amber-gold + white-hot caustic fold (peaks in r0's valleys -> pure fiery amber!)
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = 42; r1.dispInQ4 = -44;
+      r1.coreR = 255; r1.coreG = 244; r1.coreB = 222;
+      r1.sheetR = 138; r1.sheetG = 72; r1.sheetB = 18;
+      r1.outerR = 255; r1.outerG = 118; r1.outerB = 14;
+      r1.innerR = 32; r1.innerG = 132; r1.innerB = 255;
+      r1.bloomR = 165; r1.bloomG = 76; r1.bloomB = 14;
+      r1.coreGain = 185; r1.sheetGain = 68; r1.edgeGain = 178; r1.bloomGain = 76;
+      fillSheetRibbon(r1, 199.5f, 11.5f * e, 2.0f, -t * 0.95f + 2.5f, 3.8f * e, 3.0f, t * 0.80f,
+                      2.6f, 4.8f * e, 2.0f, -t * 0.75f + 2.4f,
+                      t * 0.60f + 1.95f, 2.65f, 0.01f, t * 0.60f + 5.05f, 0.62f, -1.0f, 0.98f);
+
+      // Crisp outer crystal-silver bezel filament framing the black gap
+      RibbonLut &r2 = ribbons[2];
+      r2.dispOutQ4 = 24; r2.dispInQ4 = -26;
+      r2.coreR = 245; r2.coreG = 249; r2.coreB = 255;
+      r2.sheetR = 24; r2.sheetG = 76; r2.sheetB = 195;
+      r2.outerR = 255; r2.outerG = 140; r2.outerB = 28;
+      r2.innerR = 28; r2.innerG = 128; r2.innerB = 255;
+      r2.bloomR = 14; r2.bloomG = 52; r2.bloomB = 168;
+      r2.coreGain = 195; r2.sheetGain = 26; r2.edgeGain = 105; r2.bloomGain = 42;
+      fillSheetRibbon(r2, 207.0f, 2.8f, 2.0f, t * 0.62f, 1.2f, 3.0f, -t * 0.45f,
+                      0.5f, 1.2f, 2.0f, t * 0.48f,
+                      t * 0.50f + 2.45f, 2.10f, 0.06f, t * 0.50f + 5.55f, 0.78f, -1.0f, 0.92f);
+      break;
+    }
+
+    case GLASS_PAIRING: {
+      // Reference 00:13.5 (Ready to pair):
+      // Crisp, thin inset cobalt-cyan crescent on right/bottom with pure black void on left.
+      numRibbons = 2;
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 16; r0.dispInQ4 = -22;
+      r0.coreR = 178; r0.coreG = 228; r0.coreB = 255;
+      r0.sheetR = 14; r0.sheetG = 82; r0.sheetB = 255;
+      r0.outerR = 30; r0.outerG = 122; r0.outerB = 255;
+      r0.innerR = 10; r0.innerG = 68; r0.innerB = 255;
+      r0.bloomR = 8; r0.bloomG = 52; r0.bloomB = 228;
+      r0.coreGain = 252; r0.sheetGain = 46; r0.edgeGain = 158; r0.bloomGain = 88;
+      fillSheetRibbon(r0, 199.5f, 2.4f, 2.0f, t * 0.85f, 1.0f, 3.0f, -t * 0.55f,
+                      0.5f, 1.1f, 2.0f, t * 0.7f,
+                      t * 0.85f + 2.15f, 2.9f, 0.00f, t * 0.85f + 5.15f, 0.22f, -1.0f, 1.0f);
+
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = -14; r1.dispInQ4 = 18;
+      r1.coreR = 64; r1.coreG = 150; r1.coreB = 255;
+      r1.sheetR = 10; r1.sheetG = 58; r1.sheetB = 225;
+      r1.outerR = 20; r1.outerG = 88; r1.outerB = 255;
+      r1.innerR = 8; r1.innerG = 48; r1.innerB = 232;
+      r1.bloomR = 6; r1.bloomG = 40; r1.bloomB = 198;
+      r1.coreGain = 125; r1.sheetGain = 36; r1.edgeGain = 115; r1.bloomGain = 68;
+      fillSheetRibbon(r1, 194.0f, 3.4f, 2.0f, -t * 0.7f + 1.4f, 1.4f, 3.0f, t * 0.45f,
+                      0.6f, 1.4f, 2.0f, -t * 0.6f,
+                      t * 0.85f + 2.35f, 3.3f, 0.00f, t * 0.85f + 5.35f, 0.18f, -1.0f, 0.82f);
+      break;
+    }
+
+    case GLASS_DONE: {
+      // Reference 00:09.1 (Done / Sent checkmark):
+      // Two distinct inset icy-mint crossing glass filaments with soft dark-emerald inner glow.
+      numRibbons = 2;
+      frameHazeR = 6; frameHazeG = 95; frameHazeB = 72; frameHazeGain = 48;
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 20; r0.dispInQ4 = -22;
+      r0.coreR = 248; r0.coreG = 255; r0.coreB = 252;
+      r0.sheetR = 12; r0.sheetG = 162; r0.sheetB = 124;
+      r0.outerR = 24; r0.outerG = 238; r0.outerB = 152;
+      r0.innerR = 14; r0.innerG = 212; r0.innerB = 192;
+      r0.bloomR = 6; r0.bloomG = 158; r0.bloomB = 118;
+      r0.coreGain = 255; r0.sheetGain = 36; r0.edgeGain = 148; r0.bloomGain = 92;
+      fillSheetRibbon(r0, 199.5f, 5.2f, 2.0f, t * 0.75f, 1.6f, 3.0f, -t * 0.45f,
+                      0.4f, 0.9f, 2.0f, t * 0.6f,
+                      t * 0.6f + 0.6f, 1.55f, 0.26f, t * 0.6f + 3.7f, 0.86f, -1.0f, 1.0f);
+
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = -18; r1.dispInQ4 = 20;
+      r1.coreR = 195; r1.coreG = 255; r1.coreB = 236;
+      r1.sheetR = 10; r1.sheetG = 135; r1.sheetB = 108;
+      r1.outerR = 18; r1.outerG = 218; r1.outerB = 142;
+      r1.innerR = 12; r1.innerG = 192; r1.innerB = 178;
+      r1.bloomR = 6; r1.bloomG = 128; r1.bloomB = 98;
+      r1.coreGain = 205; r1.sheetGain = 32; r1.edgeGain = 122; r1.bloomGain = 76;
+      fillSheetRibbon(r1, 191.5f, 6.0f, 2.0f, -t * 0.68f + 2.0f, 1.8f, 3.0f, t * 0.42f,
+                      0.5f, 1.0f, 2.0f, -t * 0.55f,
+                      -t * 0.55f + 2.3f, 1.85f, 0.18f, -t * 0.55f + 5.4f, 0.76f, -1.0f, 0.94f);
+      break;
+    }
+
+    case GLASS_WAITING: {
+      numRibbons = 2;
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 28; r0.dispInQ4 = -30;
+      r0.coreR = 255; r0.coreG = 238; r0.coreB = 198;
+      r0.sheetR = 168; r0.sheetG = 95; r0.sheetB = 20;
+      r0.outerR = 255; r0.outerG = 128; r0.outerB = 20;
+      r0.innerR = 255; r0.innerG = 190; r0.innerB = 64;
+      r0.bloomR = 185; r0.bloomG = 85; r0.bloomB = 12;
+      r0.coreGain = 205; r0.sheetGain = 46; r0.edgeGain = 152; r0.bloomGain = 82;
+      fillSheetRibbon(r0, 200.5f, 3.4f, 2.0f, t * 0.85f, 1.4f, 3.0f, -t * 0.55f,
+                      0.8f, 1.8f, 2.0f, t * 0.7f,
+                      t * 0.7f, 1.85f, 0.10f, t * 0.7f + 3.14f, 0.76f, g, 1.0f);
+
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = -24; r1.dispInQ4 = 26;
+      r1.coreR = 255; r1.coreG = 195; r1.coreB = 105;
+      r1.sheetR = 135; r1.sheetG = 68; r1.sheetB = 14;
+      r1.outerR = 255; r1.outerG = 98; r1.outerB = 18;
+      r1.innerR = 255; r1.innerG = 172; r1.innerB = 72;
+      r1.bloomR = 145; r1.bloomG = 62; r1.bloomB = 10;
+      r1.coreGain = 140; r1.sheetGain = 38; r1.edgeGain = 122; r1.bloomGain = 66;
+      fillSheetRibbon(r1, 194.0f, 4.4f, 2.0f, -t * 0.75f + 1.5f, 1.8f, 3.0f, t * 0.45f,
+                      1.0f, 2.0f, 2.0f, -t * 0.6f,
+                      -t * 0.55f + 1.8f, 2.2f, 0.04f, -t * 0.55f + 4.9f, 0.60f, g, 0.82f);
+      break;
+    }
+
+    case GLASS_CANCEL:
+    case GLASS_ERROR: {
+      // Reference q_cancel: sweeping fiery crimson-orange caustic crescent concentrated at the bottom rim
+      // with incandescent white-orange ridge and soft red haze rising behind the dimmed text.
+      numRibbons = 2;
+      bool isCancel = (params.mood == GLASS_CANCEL);
+      if (isCancel) {
+        frameHazeR = 165; frameHazeG = 24; frameHazeB = 16; frameHazeGain = 42;
+      }
+      RibbonLut &r0 = ribbons[0];
+      r0.dispOutQ4 = 34; r0.dispInQ4 = -38;
+      r0.coreR = 255; r0.coreG = 232; r0.coreB = 205;
+      r0.sheetR = 195; r0.sheetG = 28; r0.sheetB = 12;
+      r0.outerR = 255; r0.outerG = 38; r0.outerB = 14;
+      r0.innerR = 255; r0.innerG = 132; r0.innerB = 24;
+      r0.bloomR = 205; r0.bloomG = 20; r0.bloomB = 14;
+      r0.coreGain = 225; r0.sheetGain = 88; r0.edgeGain = 175; r0.bloomGain = 118;
+      fillSheetRibbon(r0, isCancel ? 196.0f : 200.0f, isCancel ? 7.5f : 3.6f, 2.0f, t * 1.2f,
+                      isCancel ? 3.2f : 1.5f, 3.0f, -t * 0.85f,
+                      isCancel ? 2.6f : 1.0f, isCancel ? 4.4f : 1.8f, 2.0f, t * 0.9f,
+                      isCancel ? 3.14f : t * 0.95f, isCancel ? 2.15f : 2.0f, isCancel ? 0.01f : 0.10f,
+                      isCancel ? 3.55f : t * 0.95f + 3.14f, 0.58f, -1.0f, 1.0f);
+
+      RibbonLut &r1 = ribbons[1];
+      r1.dispOutQ4 = -28; r1.dispInQ4 = 32;
+      r1.coreR = 255; r1.coreG = 148; r1.coreB = 82;
+      r1.sheetR = 155; r1.sheetG = 18; r1.sheetB = 22;
+      r1.outerR = 248; r1.outerG = 24; r1.outerB = 30;
+      r1.innerR = 255; r1.innerG = 156; r1.innerB = 42;
+      r1.bloomR = 172; r1.bloomG = 14; r1.bloomB = 18;
+      r1.coreGain = 155; r1.sheetGain = 72; r1.edgeGain = 148; r1.bloomGain = 98;
+      fillSheetRibbon(r1, isCancel ? 190.0f : 194.0f, isCancel ? 9.0f : 4.6f, 2.0f, -t * 1.05f + 1.4f,
+                      isCancel ? 3.0f : 1.8f, 3.0f, t * 0.80f,
+                      isCancel ? 2.8f : 1.1f, isCancel ? 4.8f : 2.0f, 2.0f, -t * 0.85f,
+                      isCancel ? 3.14f : -t * 0.8f + 1.5f, 2.45f, 0.01f,
+                      isCancel ? 2.75f : -t * 0.8f + 4.6f, 0.52f, -1.0f, 0.88f);
+      break;
+    }
   }
 
-  // Central aurora plasma ribbon (voice listening / active thinking)
+  // Filled liquid-glass plasma ribbon wave (Reference 00:01-00:02 & quote 00:00, 00:10).
   waveActive = params.waveAmp > 0.015f;
   if (waveActive) {
     float amp = clampf(params.waveAmp, 0.0f, 1.0f);
     for (int x = 0; x < GLASS_W; x++) {
-      float nx = ((float)x - (float)GLASS_CX) / 172.0f;  // -1..1 inside core
-      float env = clampf(1.0f - nx * nx, 0.0f, 1.0f);
-      env = env * env;
+      float nx = ((float)x - (float)GLASS_CX) / 160.0f;
+      if (fabsf(nx) >= 1.0f) {
+        waveEnv[x] = 0;
+        waveTopY[x] = waveBotY[x] = (float)GLASS_CY;
+        continue;
+      }
+      float e = 1.0f - nx * nx;
+      float env = e * e;
       waveEnv[x] = clamp8((int)(env * 255.0f * amp));
-      float base = 36.0f * amp * env;
-      waveY0[x] = (float)GLASS_CY + base * (0.65f * sinf(nx * 4.2f - t * 5.2f) + 0.35f * sinf(nx * 7.8f + t * 3.4f));
-      waveY1[x] = (float)GLASS_CY + base * (0.60f * sinf(nx * 3.5f + t * 4.1f + 1.1f) + 0.40f * cosf(nx * 6.4f - t * 2.8f));
-      waveY2[x] = (float)GLASS_CY + base * (0.55f * sinf(nx * 5.1f - t * 3.6f + 2.4f));
+
+      float sA = sinf(nx * 3.6f - t * 3.9f) * 0.64f + sinf(nx * 6.5f + t * 2.7f) * 0.36f;
+      float sB = sinf(nx * 3.1f + t * 3.3f + 1.8f) * 0.58f + cosf(nx * 5.6f - t * 2.3f) * 0.42f;
+      float thick = (18.0f + 34.0f * amp * (0.45f + 0.55f * cosf(nx * 2.4f - t * 2.4f))) * env;
+      float centerY = (float)GLASS_CY + (sA + sB) * 16.0f * amp * env;
+      float crest = (sA - sB) * 26.0f * amp * env;
+
+      float y1 = centerY - thick * 0.58f + crest * 0.52f;
+      float y2 = centerY + thick * 0.54f - crest * 0.34f;
+      waveTopY[x] = y1 < y2 ? y1 : y2;
+      waveBotY[x] = y1 < y2 ? y2 : y1;
     }
   }
 }
 
-// Fast sample helper for single canvas or sliding pair.
 static inline uint16_t sampleSingle(const uint16_t *src, int x, int y) {
   if ((unsigned)x >= (unsigned)GLASS_W || (unsigned)y >= (unsigned)GLASS_H) return 0;
   return src[y * GLASS_W + x];
@@ -755,47 +1222,150 @@ static inline uint16_t sampleSlide(const uint16_t *srcA, const uint16_t *srcB,
   return sampleSingle(srcB, x - offB, y);
 }
 
+// Reference 00:01-00:02 plasma wave: translucent sapphire-glass body, vivid saturated amber-orange
+// upper prism crest, vivid cobalt-cyan lower prism crest, and white-hot glow where crests pinch.
 static inline void applyWaveformPixel(int x, int y, uint8_t &r, uint8_t &g, uint8_t &b) {
-  uint8_t env = waveEnv[x];
-  if (!env) return;
+  uint8_t env8 = waveEnv[x];
+  if (!env8) return;
   float fy = (float)y;
-  float d0 = fabsf(fy - waveY0[x]);
-  float d1 = fabsf(fy - waveY1[x]);
-  float d2 = fabsf(fy - waveY2[x]);
-  if (d0 > 34.0f && d1 > 34.0f && d2 > 34.0f) return;
+  float yt = waveTopY[x];
+  float yb = waveBotY[x];
+  if (fy < yt - 26.0f || fy > yb + 26.0f) return;
 
-  // Luminous white plasma ribbon core + deep sapphire-cyan aurora + subtle warm prism underside
-  float core = 1.0f / (1.0f + d0 * d0 * 0.065f);
-  float h1 = 1.0f / (1.0f + d1 * d1 * 0.022f);
-  float h2 = 1.0f / (1.0f + d2 * d2 * 0.026f);
-  float e = (float)env * (1.0f / 255.0f);
+  float env = (float)env8 * (1.0f / 255.0f);
+  float span = yb - yt;
+  float pinch = clampf(1.0f - span / 24.0f, 0.0f, 1.0f);
 
-  int addR = (int)((255.0f * core + 55.0f * h1 + 195.0f * h2 * 0.30f) * e);
-  int addG = (int)((252.0f * core + 150.0f * h1 + 125.0f * h2 * 0.34f) * e);
-  int addB = (int)((255.0f * core + 255.0f * h1 + 210.0f * h2 * 0.45f) * e);
-  r = clamp8((int)r + addR);
-  g = clamp8((int)g + addG);
-  b = clamp8((int)b + addB);
+  float dt = fy - yt;
+  float db = fy - yb;
+  // Crisp bright ridges with distinct saturated chromatic fringes (not washed out to white!)
+  float topCore = 1.0f / (1.0f + dt * dt * 0.22f);
+  float botCore = 1.0f / (1.0f + db * db * 0.16f);
+  float topOrange = 1.0f / (1.0f + (dt + 2.6f) * (dt + 2.6f) * 0.055f);
+  float botBlue = 1.0f / (1.0f + (db - 3.2f) * (db - 3.2f) * 0.032f);
+
+  // Translucent sapphire-indigo liquid glass interior (smooth luminous glass sheet)
+  float fillR = 0.0f, fillG = 0.0f, fillB = 0.0f;
+  if (fy >= yt && fy <= yb) {
+    float rel = span > 1.0f ? (fy - yt) / span : 0.5f;  // 0 = top ridge, 1 = bottom ridge
+    float body = (0.44f + 0.56f * rel * rel + 0.42f * pinch) * env;
+    fillR = (78.0f + 138.0f * rel * rel + 90.0f * pinch) * body;
+    fillG = (122.0f + 112.0f * rel + 88.0f * pinch) * body;
+    fillB = (224.0f + 31.0f * rel + 31.0f * pinch) * body;
+  }
+
+  float eTop = topCore * 0.78f * env;
+  float eBot = botCore * 0.98f * env;
+  float wO = topOrange * 1.02f * env;
+  float wB = botBlue * 1.18f * env;
+
+  int outR = (int)r + (int)(fillR + 255.0f * eTop + 240.0f * eBot + 255.0f * wO * 0.94f + 12.0f * wB);
+  int outG = (int)g + (int)(fillG + 208.0f * eTop + 248.0f * eBot + 122.0f * wO * 0.86f + 112.0f * wB);
+  int outB = (int)b + (int)(fillB + 140.0f * eTop + 255.0f * eBot + 18.0f * wO * 0.65f + 255.0f * wB);
+  r = clamp8(outR);
+  g = clamp8(outG);
+  b = clamp8(outB);
 }
 
 static inline uint16_t composeLensPixel(const LensPix &lp, int y, uint16_t cR, uint16_t cG, uint16_t cB) {
-  uint8_t r = (uint8_t)((cR >> 8) & 0xF8);
-  uint8_t g = (uint8_t)((cG >> 3) & 0xFC);
-  uint8_t b = (uint8_t)((cB << 3) & 0xF8);
+  int outR = (int)((cR >> 8) & 0xF8);
+  int outG = (int)((cG >> 3) & 0xFC);
+  int outB = (int)((cB << 3) & 0xF8);
 
-  if (lp.contentFade < 255) {
-    r = (uint8_t)((r * lp.contentFade) >> 8);
-    g = (uint8_t)((g * lp.contentFade) >> 8);
-    b = (uint8_t)((b * lp.contentFade) >> 8);
-  }
-  if (waveActive && abs(y - GLASS_CY) <= 68) {
-    applyWaveformPixel(lp.x, y, r, g, b);
+  if (lp.outerMask < 255) {
+    outR = (outR * lp.outerMask) >> 8;
+    outG = (outG * lp.outerMask) >> 8;
+    outB = (outB * lp.outerMask) >> 8;
   }
 
-  uint8_t ang = lp.angle8;
-  int outR = (int)r + ((rimHiR[ang] * lp.rimHi + rimMidR[ang] * lp.rimMid + glowR[ang] * lp.glow) >> 8);
-  int outG = (int)g + ((rimHiG[ang] * lp.rimHi + rimMidG[ang] * lp.rimMid + glowG[ang] * lp.glow) >> 8);
-  int outB = (int)b + ((rimHiB[ang] * lp.rimHi + rimMidB[ang] * lp.rimMid + glowB[ang] * lp.glow) >> 8);
+  if (waveActive && abs(y - GLASS_CY) <= 78) {
+    uint8_t wr = clamp8(outR), wg = clamp8(outG), wb = clamp8(outB);
+    applyWaveformPixel(lp.x, y, wr, wg, wb);
+    outR = wr; outG = wg; outB = wb;
+  }
+
+  // 12-bit angular linear interpolation eliminates all stairstep moire on steep curves & gauge tips!
+  const uint8_t ang0 = (uint8_t)(lp.angle12 >> 4);
+  const uint8_t ang1 = (uint8_t)(ang0 + 1);
+  const int frac = (int)(lp.angle12 & 15);
+  const int rQ4 = (int)lp.rQ4;
+  int addR = 0, addG = 0, addB = 0;
+
+  if (frameHazeGain && lp.innerHaze) {
+    int hw = (lp.innerHaze * frameHazeGain) >> 8;
+    addR += (frameHazeR * hw) >> 8;
+    addG += (frameHazeG * hw) >> 8;
+    addB += (frameHazeB * hw) >> 8;
+  }
+
+  for (int k = 0; k < numRibbons; k++) {
+    const RibbonLut &rb = ribbons[k];
+    int i0 = rb.intens[ang0];
+    int i1 = rb.intens[ang1];
+    int inten = i0 + (((i1 - i0) * frac) >> 4);
+    if (!inten) continue;
+
+    int r0 = (int)rb.rQ4[ang0];
+    int r1 = (int)rb.rQ4[ang1];
+    int ribR = r0 + (((r1 - r0) * frac) >> 4);
+
+    int h0 = (int)rb.halfWQ4[ang0];
+    int h1 = (int)rb.halfWQ4[ang1];
+    int hw = h0 + (((h1 - h0) * frac) >> 4);
+
+    int d = rQ4 - ribR;
+
+    // Distance to the ribbon's silky body (0 inside [-hw, +hw], smooth Gaussian outside).
+    int absD = d < 0 ? -d : d;
+    int bodyDist = absD > hw ? (absD - hw) : 0;
+
+    // 1) Silky translucent glass sheet body
+    int pSheet = (lookupProf(profSheet, bodyDist) * rb.sheetGain) >> 8;
+
+    // 2) Razor caustic highlight along the ribbon's bright edge (+hw*0.5)
+    int dCore = d - (hw >> 1);
+    int pCore = (lookupProf(profRazor, dCore) * rb.coreGain) >> 8;
+
+    // 3) Vivid prismatic dispersion: warm amber on outward rim (+hw + dispOut), cobalt on inward rim (-hw + dispIn)
+    int pOut = (lookupProf(profMedium, d - hw - rb.dispOutQ4) * rb.edgeGain) >> 8;
+    int pIn  = (lookupProf(profMedium, d + hw - rb.dispInQ4) * rb.edgeGain) >> 8;
+
+    // 4) Deep optical glass scatter bloom
+    int pBlm = (lookupProf(profBloom, bodyDist) * rb.bloomGain) >> 8;
+
+    int sW = (pSheet * inten) >> 8;
+    int cW = (pCore * inten) >> 8;
+    int oW = (pOut * inten) >> 8;
+    int iW = (pIn * inten) >> 8;
+    int bW = (pBlm * inten) >> 8;
+
+    addR += ((rb.sheetR * sW + rb.coreR * cW + rb.outerR * oW + rb.innerR * iW + rb.bloomR * bW) >> 8);
+    addG += ((rb.sheetG * sW + rb.coreG * cW + rb.outerG * oW + rb.innerG * iW + rb.bloomG * bW) >> 8);
+    addB += ((rb.sheetB * sW + rb.coreB * cW + rb.outerB * oW + rb.innerB * iW + rb.bloomB * bW) >> 8);
+  }
+
+  if (lp.outerMask < 255) {
+    addR = (addR * lp.outerMask) >> 8;
+    addG = (addG * lp.outerMask) >> 8;
+    addB = (addB * lp.outerMask) >> 8;
+  }
+
+  // Zero-division SRAM LUT filmic tone map: crisp pearlescent highlights + rich chromatic midtones!
+  if (addR > 0 || addG > 0 || addB > 0) {
+    int peak = addR > addG ? (addR > addB ? addR : addB) : (addG > addB ? addG : addB);
+    if (peak > 195) {
+      int idx = peak < TM_LEN ? peak : (TM_LEN - 1);
+      int sc = tmScaleQ8[idx];
+      int wl = tmWhiteLift[idx];
+      addR = ((addR * sc) >> 8) + wl;
+      addG = ((addG * sc) >> 8) + wl;
+      addB = ((addB * sc) >> 8) + wl;
+    }
+  }
+
+  outR += addR;
+  outG += addG;
+  outB += addB;
   return pack565Be(clamp8(outR), clamp8(outG), clamp8(outB));
 }
 
@@ -814,7 +1384,6 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
     const RowLensInfo &ri = rowInfo[y];
     const uint16_t *srcRow = srcLe + y * GLASS_W;
 
-    // Clear margins outside the circular glass
     int clearL = ri.glassX0 - x0;
     if (clearL > 0) memset(dstRow, 0, (size_t)(clearL < w ? clearL : w) * 2);
     int clearR = x1 - ri.glassX1;
@@ -823,7 +1392,6 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
       if (start < w) memset(dstRow + start, 0, (size_t)(w - start) * 2);
     }
 
-    // 1) Left glass lens segment
     for (int i = 0; i < ri.leftCount; i++) {
       const LensPix &lp = lensPool[ri.leftOff + i];
       int sx = lp.x;
@@ -843,11 +1411,10 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
       dstRow[sx - x0] = composeLensPixel(lp, y, cR, cG, cB);
     }
 
-    // 2) Inner flat core (fast path: zero refraction!)
     int fx0 = ri.flatX0 > x0 ? ri.flatX0 : x0;
     int fx1 = ri.flatX1 < x1 ? ri.flatX1 : x1;
     if (fx1 > fx0) {
-      if (waveActive && abs(y - GLASS_CY) <= 68) {
+      if (waveActive && abs(y - GLASS_CY) <= 78) {
         for (int x = fx0; x < fx1; x++) {
           uint8_t cr, cg, cb;
           unpack565(srcRow[x], cr, cg, cb);
@@ -861,7 +1428,6 @@ void glassRenderBand(int y0, int h, int x0, int w, const uint16_t *srcLe, uint16
       }
     }
 
-    // 3) Right glass lens segment
     for (int i = 0; i < ri.rightCount; i++) {
       const LensPix &lp = lensPool[ri.rightOff + i];
       int sx = lp.x;
