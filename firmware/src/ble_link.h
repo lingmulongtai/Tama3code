@@ -22,8 +22,10 @@ static constexpr const char *TAMA_BLE_AUDIO_UUID   = "7a6d0004-3c0d-4e5a-9b1f-54
 void bleInit();
 void blePoll(const std::function<void(const String &)> &onLine);
 bool bleSendLine(const char *line);
+bool bleSendAudioPacket(const uint8_t *data, size_t len);
 bool bleIsConnected();
 bool bleIsSubscribed();
+bool bleIsAudioSubscribed();
 bool bleIsAdvertising();
 const char *bleDeviceName();
 const char *blePeerName();

@@ -15,6 +15,7 @@ static char peerAddrStr[24] = "";
 
 static volatile bool connected = false;
 static volatile bool txSubscribed = false;
+static volatile bool audioSubscribed = false;
 static volatile bool advEnabled = true;
 static volatile bool pairingMode = false;
 static volatile bool syncPending = false;
@@ -46,6 +47,7 @@ class TamaServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *server, NimBLEConnInfo &connInfo) override {
     connected = true;
     txSubscribed = false;
+    audioSubscribed = false;
     currentMtu = connInfo.getMTU();
     strlcpy(peerAddrStr, connInfo.getAddress().toString().c_str(), sizeof peerAddrStr);
     // Request low-latency connection params (15-30 ms) for snappy state & detail sync.
@@ -56,6 +58,7 @@ class TamaServerCallbacks : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &connInfo, int reason) override {
     connected = false;
     txSubscribed = false;
+    audioSubscribed = false;
     currentMtu = 23;
     peerAddrStr[0] = 0;
     if (rxMtx && xSemaphoreTake(rxMtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -107,9 +110,17 @@ class TamaTxCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+class TamaAudioCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic *, NimBLEConnInfo &, uint16_t subValue) override {
+    audioSubscribed = (subValue != 0);
+    Serial.printf("ble: audio subscribe=%u\n", (unsigned)subValue);
+  }
+};
+
 static TamaServerCallbacks serverCb;
 static TamaRxCallbacks rxCb;
 static TamaTxCallbacks txCb;
+static TamaAudioCallbacks audioCb;
 
 void bleInit() {
   if (bleServer) return;
@@ -142,6 +153,7 @@ void bleInit() {
   audioChar = svc->createCharacteristic(
       TAMA_BLE_AUDIO_UUID,
       NIMBLE_PROPERTY::NOTIFY);
+  audioChar->setCallbacks(&audioCb);
 
   bleServer->start();
 
@@ -205,8 +217,19 @@ bool bleSendLine(const char *line) {
   return true;
 }
 
+bool bleSendAudioPacket(const uint8_t *data, size_t len) {
+  if (!connected || !audioSubscribed || !audioChar || !data || len == 0) return false;
+  uint16_t mtu = currentMtu > 23 ? currentMtu : 23;
+  size_t maxChunk = mtu > 3 ? (size_t)(mtu - 3) : 20;
+  if (len > maxChunk) return false;
+  if (!audioChar->notify(data, len)) return false;
+  txTotal += (uint32_t)len;
+  return true;
+}
+
 bool bleIsConnected() { return connected; }
 bool bleIsSubscribed() { return connected && txSubscribed; }
+bool bleIsAudioSubscribed() { return connected && audioSubscribed; }
 bool bleIsAdvertising() { return bleAdv && bleAdv->isAdvertising(); }
 const char *bleDeviceName() { return devName; }
 const char *blePeerName() { return peerAddrStr; }
@@ -239,6 +262,7 @@ void bleResetLink() {
   }
   connected = false;
   txSubscribed = false;
+  audioSubscribed = false;
   peerAddrStr[0] = 0;
   advEnabled = true;
   startAdvertisingLocked();
